@@ -1,0 +1,111 @@
+@import "tailwindcss";
+
+* {
+  font-family: "Segoe UI", SegoeUI, system-ui, -apple-system, sans-serif;
+  font-weight: bold;
+}
+
+body:not([data-screen="Controller"]),
+body:not([data-screen="Controller"]) * {
+  -webkit-user-select: none;
+  -moz-user-select: none;
+  user-select: none;
+}
+
+body:not([data-screen="Controller"]) input:not(:disabled),
+body:not([data-screen="Controller"]) textarea:not(:disabled) {
+  -webkit-user-select: text;
+  -moz-user-select: text;
+  user-select: text;
+}
+
+[data-screen="Viewer"],
+[data-screen="Viewer"] *:not([data-vcnv-circle="true"]),
+.viewer-stage-root,
+.viewer-stage-root *:not([data-vcnv-circle="true"]) {
+  border-radius: 0 !important;
+}
+
+[data-vcnv-circle="true"] {
+  border-radius: 9999px !important;
+}
+
+.viewer-player-slot {
+  transition: transform 700ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.viewer-player-slot-left-hidden {
+  transform: translate3d(-110vw, 0, 0);
+}
+
+.viewer-player-slot-right-hidden {
+  transform: translate3d(110vw, 0, 0);
+}
+
+.viewer-player-slot-visible {
+  transform: translate3d(0, 0, 0);
+}
+
+.kd-slide-panel,
+.vcnv-ans-slide {
+  transition: transform 750ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.kd-slide-left-offscreen,
+.vcnv-ans-left-offscreen {
+  transition: none !important;
+  transform: translate3d(-110vw, 0, 0);
+}
+
+.kd-slide-right-offscreen,
+.vcnv-ans-right-offscreen {
+  transition: none !important;
+  transform: translate3d(110vw, 0, 0);
+}
+
+.kd-slide-center,
+.vcnv-ans-center {
+  transform: translate3d(0, 0, 0);
+}
+
+/* Mọi nút bấm ở các file HTML (trừ nút View đang active ở Controller và nút đang khóa) khi hover có màu cam #FB923C và chữ đen #000000 (độ tương phản 9.28:1 >= 7.00) */
+button:not([data-controller-view-btn="true"][aria-pressed="true"]):not(:disabled):not([aria-disabled="true"]):hover {
+  background-color: #fb923c !important;
+  background-image: none !important;
+  color: #000000 !important;
+  border-color: #ea580c !important;
+}
+
+button:disabled,
+button[aria-disabled="true"] {
+  background-color: #000000 !important;
+  background-image: none !important;
+  color: #ffffff !important;
+  border-color: #334155 !important;
+  cursor: not-allowed !important;
+}
+
+@layer base {
+  :root {
+    font-family: "Segoe UI", SegoeUI, system-ui, -apple-system, sans-serif;
+  }
+
+  body {
+    margin: 0;
+    background-color: #0b1120;
+    color: #f8fafc;
+    font-family: "Segoe UI", SegoeUI, system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .font-display {
+    font-family: "Segoe UI", SegoeUI, system-ui, -apple-system, sans-serif;
+  }
+
+  .font-mono-tabular {
+    font-family: "Segoe UI", SegoeUI, system-ui, -apple-system, sans-serif;
+    font-variant-numeric: tabular-nums;
+  }
+}
