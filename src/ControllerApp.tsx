@@ -5525,7 +5525,7 @@ export default function ControllerApp() {
                 );
                 const fullUrl =
                   typeof window !== 'undefined'
-                    ? `${window.location.origin}${relativeUrl}`
+                    ? new URL(relativeUrl, window.location.href).toString()
                     : relativeUrl;
 
                 return (

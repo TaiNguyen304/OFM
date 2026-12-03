@@ -34,14 +34,14 @@ export const MONITOR_VIEWS = [
 export type MonitorViewId = (typeof MONITOR_VIEWS)[number]['id'];
 
 export const DISPLAY_SCREENS = [
-  { id: 'Host', label: 'Host', file: '/Host.html', role: 'MC / Dẫn chương trình' },
-  { id: 'Monitor', label: 'Monitor', file: '/Monitor.html', role: 'Màn hình trình chiếu' },
-  { id: 'Player1', label: 'Player 1', file: '/Player1.html', role: 'Thí sinh 1' },
-  { id: 'Player2', label: 'Player 2', file: '/Player2.html', role: 'Thí sinh 2' },
-  { id: 'Player3', label: 'Player 3', file: '/Player3.html', role: 'Thí sinh 3' },
-  { id: 'Player4', label: 'Player 4', file: '/Player4.html', role: 'Thí sinh 4' },
-  { id: 'Player5', label: 'Player 5', file: '/Player5.html', role: 'Thí sinh 5' },
-  { id: 'Viewer', label: 'Viewer', file: '/Viewer.html', role: 'Khán giả' },
+  { id: 'Host', label: 'Host', file: 'Host.html', role: 'MC / Dẫn chương trình' },
+  { id: 'Monitor', label: 'Monitor', file: 'Monitor.html', role: 'Màn hình trình chiếu' },
+  { id: 'Player1', label: 'Player 1', file: 'Player1.html', role: 'Thí sinh 1' },
+  { id: 'Player2', label: 'Player 2', file: 'Player2.html', role: 'Thí sinh 2' },
+  { id: 'Player3', label: 'Player 3', file: 'Player3.html', role: 'Thí sinh 3' },
+  { id: 'Player4', label: 'Player 4', file: 'Player4.html', role: 'Thí sinh 4' },
+  { id: 'Player5', label: 'Player 5', file: 'Player5.html', role: 'Thí sinh 5' },
+  { id: 'Viewer', label: 'Viewer', file: 'Viewer.html', role: 'Khán giả' },
 ] as const;
 
 export type ScreenId = 'Controller' | 'Portal' | (typeof DISPLAY_SCREENS)[number]['id'];

@@ -40,7 +40,7 @@ function rememberPlaybackId(playbackId: string): boolean {
 
 function encodeMediaUrl(rawSrc: string): string {
   const parts = rawSrc.split('/').filter((segment) => segment.length > 0);
-  return '/' + parts.map((segment) => encodeURIComponent(segment)).join('/');
+  return './' + parts.map((segment) => encodeURIComponent(segment)).join('/');
 }
 
 function clearBgmTimer(state: ActiveBgmState): void {

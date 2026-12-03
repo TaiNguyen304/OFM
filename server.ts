@@ -7,6 +7,10 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
 import {
+  HTML_ENTRY_MAP,
+  renderDevHtmlTemplate,
+} from './scripts/html-entries.mjs';
+import {
   CHP_AUDIO,
   CHP_TIMER_MS,
   DEFAULT_VIEW,
@@ -3479,6 +3483,31 @@ async function startServer(): Promise<void> {
       server: { middlewareMode: true },
       appType: 'mpa',
     });
+
+    app.use(async (req, res, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        next();
+        return;
+      }
+      const cleanPath = req.path.replace(/^\/+/, '');
+      const targetHtml = cleanPath === '' ? 'index.html' : cleanPath;
+      if (!HTML_ENTRY_MAP.has(targetHtml)) {
+        next();
+        return;
+      }
+      try {
+        const rawTemplate = renderDevHtmlTemplate(targetHtml);
+        const transformed = await vite.transformIndexHtml(
+          req.originalUrl,
+          rawTemplate,
+        );
+        res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(transformed);
+      } catch (err) {
+        vite.ssrFixStacktrace(err as Error);
+        next(err);
+      }
+    });
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');

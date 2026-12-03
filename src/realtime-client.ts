@@ -190,6 +190,23 @@ export function getUrlRoomParams(): {
   };
 }
 
+function isStaticBrowserHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.location.protocol === 'file:') return true;
+  const host = window.location.hostname.toLowerCase();
+  return (
+    host.endsWith('.github.io') ||
+    host.endsWith('.pages.dev') ||
+    host.endsWith('.netlify.app')
+  );
+}
+
+function randomDigitsInt(min: number, max: number): number {
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  return min + (arr[0] % (max - min));
+}
+
 export async function createRoomOnServer(): Promise<RoomInfo> {
   const supabase = await getSupabaseClientAsync();
   if (supabase) {
@@ -221,7 +238,20 @@ export async function createRoomOnServer(): Promise<RoomInfo> {
     };
   }
 
-  const res = await fetch('/api/rooms', {
+  if (isStaticBrowserHost()) {
+    return {
+      roomId: String(randomDigitsInt(100000, 1000000)),
+      playerPasswords: [
+        String(randomDigitsInt(1000, 10000)),
+        String(randomDigitsInt(1000, 10000)),
+        String(randomDigitsInt(1000, 10000)),
+        String(randomDigitsInt(1000, 10000)),
+        String(randomDigitsInt(1000, 10000)),
+      ],
+    };
+  }
+
+  const res = await fetch('./api/rooms', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
   });
@@ -396,6 +426,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   let reconnectTimer: number | null = null;
   let heartbeatTimer: number | null = null;
   let supabaseClient: SupabaseClient | null = null;
+  let staticBroadcastMode = false;
   let supabaseChannel: RealtimeChannel | null = null;
   let supabaseJoined = false;
   let supabaseExpiryTimer: number | null = null;
@@ -405,6 +436,10 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   let latestRawSnapshot: RoomSnapshot = createEmptyRoomSnapshot();
   let destroyed = false;
   let reconnectAttempt = 0;
+
+  function useEngineMode(): boolean {
+    return Boolean(supabaseClient || staticBroadcastMode);
+  }
 
   const channel =
     typeof BroadcastChannel !== 'undefined'
@@ -447,7 +482,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
 
   function scheduleSupabaseExpiry(snapshot: RoomSnapshot): void {
     clearSupabaseExpiryTimer();
-    if (!isController || !supabaseClient || destroyed) return;
+    if (!isController || !useEngineMode() || destroyed) return;
 
     const candidates: number[] = [];
     if (snapshot.khoiDongState.timerRunning && snapshot.khoiDongState.timerEndsAt) {
@@ -526,7 +561,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     reducer: (prev: RoomSnapshot, nowMs: number) => RoomSnapshot,
   ): Promise<void> {
     const sb = supabaseClient;
-    if (!sb || destroyed) return;
+    if ((!sb && !staticBroadcastMode) || destroyed) return;
 
     mutationChain = mutationChain.then(async () => {
       if (destroyed) return;
@@ -535,6 +570,13 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       const next = reducer(prev, nowMs);
       if (next === prev) return;
 
+      if (!sb && staticBroadcastMode) {
+        applyHydratedSnapshot(next);
+        channel?.postMessage({ type: 'snapshot:update', snapshot: next });
+        return;
+      }
+
+      if (!sb) return;
       const patch = buildSupabasePatch(prev, next);
       if (Object.keys(patch).length <= 1) return;
 
@@ -882,7 +924,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       if (activeAuth) {
         headers['X-Player-Auth'] = activeAuth;
       }
-      const res = await fetch(buildRoomApiUrl('/api/state', { screen }), {
+      const res = await fetch(buildRoomApiUrl('./api/state', { screen }), {
         cache: 'no-store',
         headers,
       });
@@ -1151,7 +1193,15 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
         playbackId?: unknown;
         command?: unknown;
       };
-      if (payload?.type === 'view:changed') {
+      if (payload?.type === 'snapshot:update' && (payload as { snapshot?: unknown }).snapshot) {
+        const incoming = normalizeRoomSnapshot(
+          (payload as { snapshot: Record<string, unknown> }).snapshot,
+          latestRawSnapshot,
+        );
+        applyHydratedSnapshot(incoming);
+      } else if (payload?.type === 'snapshot:request' && isController && staticBroadcastMode) {
+        channel?.postMessage({ type: 'snapshot:update', snapshot: latestRawSnapshot });
+      } else if (payload?.type === 'view:changed') {
         applyRemoteView(payload.view, payload.updatedAt);
       } else if (payload?.type === 'data:updated') {
         applyRemoteShowData(payload.showData, payload.updatedAt);
@@ -1187,6 +1237,14 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       await startSupabaseTransport(sb);
       return;
     }
+    if (isStaticBrowserHost()) {
+      staticBroadcastMode = true;
+      emitState({ connected: true });
+      if (!isController) {
+        channel?.postMessage({ type: 'snapshot:request' });
+      }
+      return;
+    }
     void fetchInitialState();
     connectWs();
   }
@@ -1194,7 +1252,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   void initTransport();
 
   async function setView(view: ViewId): Promise<void> {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       await queueSupabaseMutation((prev, nowMs) => applyViewChange(prev, view, nowMs));
       return;
@@ -1209,7 +1267,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       return;
     }
 
-    await fetch(buildRoomApiUrl('/api/view'), {
+    await fetch(buildRoomApiUrl('./api/view'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ view, roomId: activeRoomId }),
@@ -1217,7 +1275,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   async function updateShowData(patch: Partial<ShowData>): Promise<void> {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       await queueSupabaseMutation((prev, nowMs) => applyShowDataPatch(prev, patch, nowMs));
       return;
@@ -1236,7 +1294,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       return;
     }
 
-    await fetch(buildRoomApiUrl('/api/show-data'), {
+    await fetch(buildRoomApiUrl('./api/show-data'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...patch, roomId: activeRoomId }),
@@ -1248,7 +1306,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     round: AnswerRoundKey | BuzzRoundKey,
     unlocked: boolean,
   ): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyRoundLock(prev, kind, round, unlocked, nowMs),
@@ -1276,6 +1334,9 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
         p_round: round,
         p_answer: upperStr,
       });
+      return;
+    }
+    if (staticBroadcastMode) {
       return;
     }
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -1314,6 +1375,9 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
         });
       return;
     }
+    if (staticBroadcastMode) {
+      return;
+    }
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(
         JSON.stringify({
@@ -1326,7 +1390,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function clearMonitor(target: 'buzz' | 'answer' | 'all', round?: string): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyClearMonitor(prev, target, round, nowMs),
@@ -1342,7 +1406,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     turnType: KhoiDongTurnType,
     playerIndex?: number,
   ): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyKhoiDongSelectTurn(prev, turnType, playerIndex, nowMs),
@@ -1361,7 +1425,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function controlKhoiDongTimer(action: 'start' | 'pause' | 'reset'): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyKhoiDongTimer(prev, action, nowMs),
@@ -1377,7 +1441,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     action: 'correct' | 'wrong' | 'skip',
     targetPlayerIndex?: number,
   ): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyKhoiDongJudge(prev, action, targetPlayerIndex, nowMs),
@@ -1396,7 +1460,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function toggleKhoiDongGraphics(visible?: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyKhoiDongToggleGraphics(prev, visible, nowMs),
@@ -1409,7 +1473,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function toggleKhoiDongQuestion(visible?: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyKhoiDongToggleQuestion(prev, visible, nowMs),
@@ -1422,7 +1486,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function animateKhoiDongGraphics(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyKhoiDongAnimateGraphics(prev, nowMs),
@@ -1437,7 +1501,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   function controlKhoiDongBuzz(
     action: 'open' | 'reset-open' | 'reset-lock',
   ): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyKhoiDongBuzz(prev, action, nowMs),
@@ -1450,7 +1514,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function setVcnvSubView(subView: VcnvSubView): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvSubView(prev, subView, nowMs),
@@ -1463,7 +1527,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function toggleVcnvRows(visible?: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvToggleRows(prev, visible, nowMs),
@@ -1476,7 +1540,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function selectVcnvRow(rowIndex: number): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvSelectRow(prev, rowIndex, nowMs),
@@ -1489,7 +1553,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function deselectVcnvRow(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvDeselectRow(prev, nowMs),
@@ -1502,7 +1566,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function judgeVcnvRow(action: 'correct' | 'wrong', rowIndex?: number): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvJudgeRow(prev, action, rowIndex, nowMs),
@@ -1515,7 +1579,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function revealAllVcnvRows(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvRevealAllRows(prev, nowMs),
@@ -1528,7 +1592,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function resetAllVcnvRows(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvResetAllRows(prev, nowMs),
@@ -1541,7 +1605,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function toggleVcnvQuestionGraphic(visible?: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvToggleQuestionGraphic(prev, visible, nowMs),
@@ -1556,7 +1620,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function animateVcnvQuestion(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvAnimateQuestion(prev, nowMs),
@@ -1569,7 +1633,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function toggleVcnvQuestion(visible?: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvToggleQuestion(prev, visible, nowMs),
@@ -1582,7 +1646,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function startVcnv15s(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvStart15s(prev, nowMs),
@@ -1595,7 +1659,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function startVcnvFinal15s(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvStartFinal15s(prev, nowMs),
@@ -1608,7 +1672,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function closeVcnvQuestion(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvCloseQuestion(prev, nowMs),
@@ -1621,7 +1685,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function showVcnvAnswers(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvShowAnswers(prev, nowMs),
@@ -1634,7 +1698,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function animateVcnvAnswers(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvAnimateAnswers(prev, nowMs),
@@ -1647,7 +1711,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function setVcnvLockedPlayers(lockedPlayers: boolean[]): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvLockedPlayers(prev, lockedPlayers, nowMs),
@@ -1662,7 +1726,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function setVcnvLockBuzzPlayer5(locked: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvLockBuzzPlayer5(prev, locked, nowMs),
@@ -1675,7 +1739,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function toggleVcnvPiece(pieceIndex: number): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvTogglePiece(prev, pieceIndex, nowMs),
@@ -1688,7 +1752,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function setAllVcnvPieces(revealed: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvSetAllPieces(prev, revealed, nowMs),
@@ -1701,7 +1765,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function randomizeVcnvPieces(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvRandomizePieces(prev, nowMs),
@@ -1716,7 +1780,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   function controlVcnvBuzz(
     action: 'open' | 'lock' | 'reset-open' | 'reset-lock',
   ): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVcnvBuzz(prev, action, nowMs),
@@ -1729,7 +1793,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function setTangTocSubView(subView: TangTocSubView): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyTangTocSubView(prev, subView, nowMs),
@@ -1742,7 +1806,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function selectTangTocQuestion(questionIndex: number): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyTangTocSelectQuestion(prev, questionIndex, nowMs),
@@ -1757,7 +1821,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function setTangTocDuration(durationSec: TangTocDurationSec): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyTangTocSetDuration(prev, durationSec, nowMs),
@@ -1770,7 +1834,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function toggleTangTocQuestionGraphic(visible?: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyTangTocToggleQuestionGraphic(prev, visible, nowMs),
@@ -1785,7 +1849,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function animateTangTocQuestion(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyTangTocAnimateQuestion(prev, nowMs),
@@ -1798,7 +1862,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function toggleTangTocQuestion(visible?: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyTangTocToggleQuestion(prev, visible, nowMs),
@@ -1811,7 +1875,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function toggleTangTocMedia(visible?: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyTangTocToggleMedia(prev, visible, nowMs),
@@ -1824,7 +1888,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function runTangTocMediaAndTimer(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyTangTocStartCountdown(prev, true, nowMs),
@@ -1837,7 +1901,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function startTangTocTimer(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyTangTocStartCountdown(prev, false, nowMs),
@@ -1850,7 +1914,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function closeTangTocQuestion(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyTangTocCloseQuestion(prev, nowMs),
@@ -1863,7 +1927,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function showTangTocAnswers(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyTangTocShowAnswers(prev, nowMs),
@@ -1876,7 +1940,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function animateTangTocAnswers(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyTangTocAnimateAnswers(prev, nowMs),
@@ -1889,7 +1953,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function setVeDichSubView(subView: VeDichSubView): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichSubView(prev, subView, nowMs),
@@ -1902,7 +1966,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function setVeDichMode(mode: VeDichMode): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichMode(prev, mode, nowMs),
@@ -1915,7 +1979,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function setVeDichBoardMusic(boardMusic: VeDichBoardMusic): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichBoardMusic(prev, boardMusic, nowMs),
@@ -1928,7 +1992,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function setVeDichQuestionMusic(questionMusic: VeDichQuestionMusic): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichQuestionMusic(prev, questionMusic, nowMs),
@@ -1943,7 +2007,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function selectVeDichPlayer(playerIndex: number): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichSelectPlayer(prev, playerIndex, nowMs),
@@ -1956,7 +2020,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function selectVeDichBoardCell(cellIndex: number): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichSelectBoardCell(prev, cellIndex, nowMs),
@@ -1969,7 +2033,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function resetVeDichBoard(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichResetBoard(prev, nowMs),
@@ -1982,7 +2046,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function toggleVeDichBoardGraphic(visible?: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichToggleBoardGraphic(prev, visible, nowMs),
@@ -1997,7 +2061,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function animateVeDichBoard(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichAnimateBoard(prev, nowMs),
@@ -2010,7 +2074,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function selectVeDichQuestion(questionIndex: number): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichSelectQuestion(prev, questionIndex, nowMs),
@@ -2025,7 +2089,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function toggleVeDichQuestionGraphic(visible?: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichToggleQuestionGraphic(prev, visible, nowMs),
@@ -2040,7 +2104,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function animateVeDichQuestion(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichAnimateQuestion(prev, nowMs),
@@ -2053,7 +2117,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function toggleVeDichQuestion(visible?: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichToggleQuestion(prev, visible, nowMs),
@@ -2066,7 +2130,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function toggleVeDichMedia(visible?: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichToggleMedia(prev, visible, nowMs),
@@ -2079,7 +2143,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function playVeDichMedia(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichPlayMedia(prev, nowMs),
@@ -2095,7 +2159,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     durationSec: 5 | 10 | 15 | 20 | 30,
     mode: 'think' | 'answer' | 'buzz',
   ): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichStartCountdown(prev, durationSec, mode, nowMs),
@@ -2110,7 +2174,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function setVeDichClockDuration(durationSec: VeDichClockDurationSec): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichSetClockDuration(prev, durationSec, nowMs),
@@ -2125,7 +2189,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function setVeDichLockedBuzzPlayers(lockedPlayers: boolean[]): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichLockedBuzzPlayers(prev, lockedPlayers, nowMs),
@@ -2143,7 +2207,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function toggleVeDichStar(selected?: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichToggleStar(prev, selected, nowMs),
@@ -2156,7 +2220,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function closeVeDichQuestion(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichCloseQuestion(prev, nowMs),
@@ -2169,7 +2233,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function showVeDichAnswers(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichShowAnswers(prev, nowMs),
@@ -2182,7 +2246,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function animateVeDichAnswers(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyVeDichAnimateAnswers(prev, nowMs),
@@ -2195,7 +2259,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function toggleChpQuestionGraphic(visible?: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyChpToggleQuestionGraphic(prev, visible, nowMs),
@@ -2210,7 +2274,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function toggleChpQuestion(visible?: boolean): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyChpToggleQuestion(prev, visible, nowMs),
@@ -2223,7 +2287,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function setChpVisiblePlayers(visiblePlayers: boolean[]): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyChpVisiblePlayers(prev, visiblePlayers, nowMs),
@@ -2238,7 +2302,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function setChpLockedBuzzPlayers(lockedPlayers: boolean[]): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyChpLockedBuzzPlayers(prev, lockedPlayers, nowMs),
@@ -2256,7 +2320,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function controlChpTimer(action: 'start15s' | 'pause' | 'resume'): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyChpControlTimer(prev, action, nowMs),
@@ -2269,7 +2333,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function closeChpQuestion(): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyChpCloseQuestion(prev, nowMs),
@@ -2282,7 +2346,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function nextChpQuestion(questionIndex?: number): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       if (!isController) return;
       void queueSupabaseMutation((prev, nowMs) =>
         applyChpNextQuestion(prev, questionIndex, nowMs),
@@ -2295,7 +2359,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function sendAudioCommand(command: AudioCommandPayload): void {
-    if (supabaseClient) {
+    if (useEngineMode()) {
       broadcastSupabaseAudio(command);
       return;
     }
@@ -2307,7 +2371,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       return;
     }
 
-    void fetch(buildRoomApiUrl('/api/audio/command'), {
+    void fetch(buildRoomApiUrl('./api/audio/command'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(command),

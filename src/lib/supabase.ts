@@ -48,6 +48,17 @@ export function getSupabaseClientSync(): SupabaseClient | null {
   return null;
 }
 
+function isStaticOnlyHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.location.protocol === 'file:') return true;
+  const host = window.location.hostname.toLowerCase();
+  return (
+    host.endsWith('.github.io') ||
+    host.endsWith('.pages.dev') ||
+    host.endsWith('.netlify.app')
+  );
+}
+
 export async function getSupabaseClientAsync(): Promise<SupabaseClient | null> {
   if (cachedClient !== undefined) {
     return cachedClient;
@@ -56,10 +67,14 @@ export async function getSupabaseClientAsync(): Promise<SupabaseClient | null> {
   if (syncClient) {
     return syncClient;
   }
+  if (isStaticOnlyHost()) {
+    cachedClient = null;
+    return null;
+  }
   if (!initPromise) {
     initPromise = (async () => {
       try {
-        const res = await fetch('/api/supabase-config', { cache: 'no-store' });
+        const res = await fetch('./api/supabase-config', { cache: 'no-store' });
         if (!res.ok) {
           cachedClient = null;
           return null;
