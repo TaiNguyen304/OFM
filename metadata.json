@@ -1,0 +1,6 @@
+{
+  "name": "Olympia Show Control",
+  "description": "Hệ thống điều khiển và đồng bộ View thời gian thực giữa Controller và các màn hình Host, Monitor, Player1-5, Viewer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
