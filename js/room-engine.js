@@ -1,10 +1,14 @@
 import {
+  CHP_AUDIO,
   CHP_TIMER_MS,
   DEFAULT_VIEW,
+  KHOI_DONG_AUDIO,
   KHOI_DONG_MAX_QUESTIONS,
   KHOI_DONG_TIMER_MS,
+  VCNV_AUDIO,
   VCNV_ROW_COUNT,
   VCNV_TIMER_MS,
+  VD_AUDIO,
   VE_DICH_BOARD_CELL_COUNT,
   createEmptyChpState,
   createEmptyKhoiDongState,
@@ -16,6 +20,7 @@ import {
   createEmptyVeDichState,
   generateRandomVcnvPieces,
   getKhoiDongQuestions,
+  getViewRounds,
   isValidViewId,
 } from './views.js';
 
@@ -74,6 +79,47 @@ function computeRemainingFromEndsAt(running, endsAt, fallbackMs) {
   return fallbackMs;
 }
 
+function normalizeBuzzEntries(arr) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const item of arr) {
+    if (!item || typeof item !== 'object') continue;
+    const pIdx = Number(item.playerIndex ?? item.player_index);
+    if (!Number.isInteger(pIdx) || pIdx < 0 || pIdx > 4) continue;
+    const rawName = item.playerName ?? item.player_name;
+    const timeMs = Number(item.timeMs ?? item.time_ms);
+    const timestamp = Number(item.timestamp);
+    out.push({
+      playerIndex: pIdx,
+      playerName: typeof rawName === 'string' && rawName.trim() ? rawName : undefined,
+      timeMs: Number.isFinite(timeMs) && timeMs >= 0 ? Math.round(timeMs) : 0,
+      timestamp: Number.isFinite(timestamp) ? timestamp : 0,
+    });
+  }
+  return out;
+}
+
+function normalizeAnswerEntries(arr) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const item of arr) {
+    if (!item || typeof item !== 'object') continue;
+    const pIdx = Number(item.playerIndex ?? item.player_index);
+    if (!Number.isInteger(pIdx) || pIdx < 0 || pIdx > 4) continue;
+    const rawName = item.playerName ?? item.player_name;
+    const timeMs = Number(item.timeMs ?? item.time_ms);
+    const timestamp = Number(item.timestamp);
+    out.push({
+      playerIndex: pIdx,
+      playerName: typeof rawName === 'string' && rawName.trim() ? rawName : undefined,
+      answer: String(item.answer ?? '').toUpperCase(),
+      timeMs: Number.isFinite(timeMs) && timeMs >= 0 ? Math.round(timeMs) : 0,
+      timestamp: Number.isFinite(timestamp) ? timestamp : 0,
+    });
+  }
+  return out;
+}
+
 export function normalizeRoomSnapshot(raw, prevFallback) {
   const base = prevFallback ?? createEmptyRoomSnapshot();
   const src = raw && typeof raw === 'object' ? raw : {};
@@ -98,15 +144,15 @@ export function normalizeRoomSnapshot(raw, prevFallback) {
   const rawAnswers = rawMonitor.answers && typeof rawMonitor.answers === 'object' ? rawMonitor.answers : {};
   const monitorData = {
     buzzes: {
-      round1: Array.isArray(rawBuzzes.round1) ? rawBuzzes.round1 : base.monitorData.buzzes.round1,
-      round2: Array.isArray(rawBuzzes.round2) ? rawBuzzes.round2 : base.monitorData.buzzes.round2,
-      round4: Array.isArray(rawBuzzes.round4) ? rawBuzzes.round4 : base.monitorData.buzzes.round4,
-      chp: Array.isArray(rawBuzzes.chp) ? rawBuzzes.chp : base.monitorData.buzzes.chp,
+      round1: Array.isArray(rawBuzzes.round1) ? normalizeBuzzEntries(rawBuzzes.round1) : base.monitorData.buzzes.round1,
+      round2: Array.isArray(rawBuzzes.round2) ? normalizeBuzzEntries(rawBuzzes.round2) : base.monitorData.buzzes.round2,
+      round4: Array.isArray(rawBuzzes.round4) ? normalizeBuzzEntries(rawBuzzes.round4) : base.monitorData.buzzes.round4,
+      chp: Array.isArray(rawBuzzes.chp) ? normalizeBuzzEntries(rawBuzzes.chp) : base.monitorData.buzzes.chp,
     },
     answers: {
-      round2: Array.isArray(rawAnswers.round2) ? rawAnswers.round2 : base.monitorData.answers.round2,
-      round3: Array.isArray(rawAnswers.round3) ? rawAnswers.round3 : base.monitorData.answers.round3,
-      round4: Array.isArray(rawAnswers.round4) ? rawAnswers.round4 : base.monitorData.answers.round4,
+      round2: Array.isArray(rawAnswers.round2) ? normalizeAnswerEntries(rawAnswers.round2) : base.monitorData.answers.round2,
+      round3: Array.isArray(rawAnswers.round3) ? normalizeAnswerEntries(rawAnswers.round3) : base.monitorData.answers.round3,
+      round4: Array.isArray(rawAnswers.round4) ? normalizeAnswerEntries(rawAnswers.round4) : base.monitorData.answers.round4,
     },
   };
 
@@ -1685,3 +1731,220 @@ export function applyChpNextQuestion(prev, questionIndex, nowMs = Date.now()) {
     updatedAt: nowMs,
   };
 }
+
+export function applyPlayerBuzz(prev, round, playerIndex, clientTimeMs, nowMs = Date.now()) {
+  if (round !== 'round1' && round !== 'round2' && round !== 'round4' && round !== 'chp') {
+    return { next: prev, changed: false, audioCommands: [] };
+  }
+  if (!Number.isInteger(playerIndex) || playerIndex < 0 || playerIndex > 4) {
+    return { next: prev, changed: false, audioCommands: [] };
+  }
+  const activeRounds = getViewRounds(prev.view);
+  if (activeRounds.buzzRound !== round) {
+    return { next: prev, changed: false, audioCommands: [] };
+  }
+  if (!prev.roundControl.buzzUnlocked[round]) {
+    return { next: prev, changed: false, audioCommands: [] };
+  }
+  if (round === 'round2' && playerIndex === 4 && prev.vcnvState.lockBuzzPlayer5) {
+    return { next: prev, changed: false, audioCommands: [] };
+  }
+  if (round === 'round4' && prev.veDichState.lockedBuzzPlayers?.[playerIndex]) {
+    return { next: prev, changed: false, audioCommands: [] };
+  }
+  if (round === 'chp') {
+    if (prev.chpState.lockedBuzzPlayers?.[playerIndex]) {
+      return { next: prev, changed: false, audioCommands: [] };
+    }
+    if (prev.chpState.attemptedBuzzPlayers?.[playerIndex]) {
+      return { next: prev, changed: false, audioCommands: [] };
+    }
+    if (prev.chpState.activeBuzzPlayerIndex !== null) {
+      return { next: prev, changed: false, audioCommands: [] };
+    }
+  }
+
+  const list = prev.monitorData.buzzes[round] ?? [];
+  if ((round === 'round1' || round === 'round4') && list.length >= 1) {
+    return { next: prev, changed: false, audioCommands: [] };
+  }
+  if (list.some((b) => b.playerIndex === playerIndex)) {
+    return { next: prev, changed: false, audioCommands: [] };
+  }
+
+  const openedAt = prev.roundControl.buzzOpenedAt?.[round];
+  const computedTimeMs =
+    typeof openedAt === 'number' && Number.isFinite(openedAt)
+      ? Math.max(0, Math.round(nowMs - openedAt))
+      : typeof clientTimeMs === 'number' && Number.isFinite(clientTimeMs) && clientTimeMs >= 0
+        ? Math.round(clientTimeMs)
+        : 0;
+
+  const entry = {
+    playerIndex,
+    playerName: prev.showData.players[playerIndex]?.trim() || undefined,
+    timeMs: computedTimeMs,
+    timestamp: nowMs,
+  };
+
+  let nextRoundControl = prev.roundControl;
+  let nextVeDichState = prev.veDichState;
+  let nextChpState = prev.chpState;
+  const audioCommands = [];
+  const randSuffix = Math.random().toString(36).slice(2, 7);
+
+  if (round === 'round1') {
+    nextRoundControl = {
+      ...nextRoundControl,
+      buzzUnlocked: { ...nextRoundControl.buzzUnlocked, round1: false },
+      buzzOpenedAt: { ...nextRoundControl.buzzOpenedAt, round1: null },
+    };
+    audioCommands.push({
+      action: 'play',
+      src: KHOI_DONG_AUDIO.buzzer,
+      channel: 'sfx',
+      playbackId: `kd-buzz-${nowMs}-${playerIndex}-${randSuffix}`,
+    });
+  } else if (round === 'round2') {
+    audioCommands.push({
+      action: 'play',
+      src: VCNV_AUDIO.buzzer,
+      channel: 'sfx',
+      playbackId: `vcnv-buzz-${nowMs}-${playerIndex}-${randSuffix}`,
+    });
+  } else if (round === 'round4') {
+    nextRoundControl = {
+      ...nextRoundControl,
+      buzzUnlocked: { ...nextRoundControl.buzzUnlocked, round4: false },
+      buzzOpenedAt: { ...nextRoundControl.buzzOpenedAt, round4: null },
+    };
+    if (prev.veDichState.timerRunning && prev.veDichState.timerMode === 'buzz') {
+      const remaining = computeRemainingFromEndsAt(
+        prev.veDichState.timerRunning,
+        prev.veDichState.timerEndsAt,
+        prev.veDichState.timerRemainingMs,
+      );
+      nextVeDichState = {
+        ...prev.veDichState,
+        timerRunning: false,
+        timerRemainingMs: remaining,
+        timerEndsAt: null,
+        timerMode: null,
+      };
+    }
+    audioCommands.push({
+      action: 'play',
+      src: VD_AUDIO.buzzer,
+      channel: 'sfx',
+      playbackId: `vd-buzz-${nowMs}-${playerIndex}-${randSuffix}`,
+    });
+  } else if (round === 'chp') {
+    nextRoundControl = {
+      ...nextRoundControl,
+      buzzUnlocked: { ...nextRoundControl.buzzUnlocked, chp: false },
+      buzzOpenedAt: { ...nextRoundControl.buzzOpenedAt, chp: null },
+    };
+    const remaining =
+      prev.chpState.timerRunning && typeof prev.chpState.timerEndsAt === 'number'
+        ? Math.max(0, Math.round(prev.chpState.timerEndsAt - nowMs))
+        : prev.chpState.timerRemainingMs;
+    const nextAttempted = [...(prev.chpState.attemptedBuzzPlayers ?? [false, false, false, false, false])];
+    nextAttempted[playerIndex] = true;
+    nextChpState = {
+      ...prev.chpState,
+      attemptedBuzzPlayers: nextAttempted,
+      activeBuzzPlayerIndex: playerIndex,
+      timerRunning: false,
+      timerRemainingMs: remaining,
+      timerEndsAt: null,
+    };
+    audioCommands.push({
+      action: 'pause-bgm',
+      playbackId: `chp-pause-${nowMs}-${playerIndex}-${randSuffix}`,
+    });
+    audioCommands.push({
+      action: 'play',
+      src: CHP_AUDIO.buzzer,
+      channel: 'sfx',
+      playbackId: `chp-buzz-${nowMs}-${playerIndex}-${randSuffix}`,
+    });
+  }
+
+  return {
+    changed: true,
+    audioCommands,
+    next: {
+      ...prev,
+      monitorData: {
+        ...prev.monitorData,
+        buzzes: {
+          ...prev.monitorData.buzzes,
+          [round]: [...list, entry],
+        },
+      },
+      roundControl: nextRoundControl,
+      veDichState: nextVeDichState,
+      chpState: nextChpState,
+      updatedAt: nowMs,
+    },
+  };
+}
+
+export function applyPlayerAnswer(prev, round, playerIndex, rawAnswer, clientTimeMs, nowMs = Date.now()) {
+  if (round !== 'round2' && round !== 'round3' && round !== 'round4') {
+    return { next: prev, changed: false };
+  }
+  if (!Number.isInteger(playerIndex) || playerIndex < 0 || playerIndex > 4) {
+    return { next: prev, changed: false };
+  }
+  const activeRounds = getViewRounds(prev.view);
+  if (activeRounds.answerRound !== round) {
+    return { next: prev, changed: false };
+  }
+  if (!prev.roundControl.answerUnlocked[round]) {
+    return { next: prev, changed: false };
+  }
+  if (round === 'round2' && prev.vcnvState.lockedAnswerPlayers?.[playerIndex]) {
+    return { next: prev, changed: false };
+  }
+
+  const answerStr = String(rawAnswer ?? '').toUpperCase();
+  const openedAt = prev.roundControl.answerOpenedAt?.[round];
+  const computedTimeMs =
+    typeof openedAt === 'number' && Number.isFinite(openedAt)
+      ? Math.max(0, Math.round(nowMs - openedAt))
+      : typeof clientTimeMs === 'number' && Number.isFinite(clientTimeMs) && clientTimeMs >= 0
+        ? Math.round(clientTimeMs)
+        : 0;
+
+  const list = [...(prev.monitorData.answers[round] ?? [])];
+  const existingIdx = list.findIndex((a) => a.playerIndex === playerIndex);
+  const entry = {
+    playerIndex,
+    playerName: prev.showData.players[playerIndex]?.trim() || undefined,
+    answer: answerStr,
+    timeMs: computedTimeMs,
+    timestamp: nowMs,
+  };
+  if (existingIdx >= 0) {
+    list[existingIdx] = entry;
+  } else {
+    list.push(entry);
+  }
+
+  return {
+    changed: true,
+    next: {
+      ...prev,
+      monitorData: {
+        ...prev.monitorData,
+        answers: {
+          ...prev.monitorData.answers,
+          [round]: list,
+        },
+      },
+      updatedAt: nowMs,
+    },
+  };
+}
+

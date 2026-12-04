@@ -16,6 +16,8 @@ import {
   applyKhoiDongTimer,
   applyKhoiDongToggleGraphics,
   applyKhoiDongToggleQuestion,
+  applyPlayerAnswer,
+  applyPlayerBuzz,
   applyRoundLock,
   applyShowDataPatch,
   applyTangTocAnimateAnswers,
@@ -77,6 +79,7 @@ import {
   hydrateLiveSnapshot,
   normalizeRoomSnapshot,
 } from './room-engine.js';
+import { SUPABASE_ANON_KEY, SUPABASE_URL } from './supabase-config.js';
 import {
   DEFAULT_VIEW,
   VCNV_ROW_COUNT,
@@ -117,6 +120,19 @@ function isValidHttpUrl(rawUrl) {
   } catch {
     return false;
   }
+}
+
+function resolveStaticSupabaseConfig() {
+  const globalObj =
+    typeof window !== 'undefined'
+      ? window.__OLYMPIA_SUPABASE__ || window.__SUPABASE_CONFIG__ || null
+      : null;
+  const url = String(globalObj?.url ?? SUPABASE_URL ?? '').trim();
+  const anonKey = String(globalObj?.anonKey ?? SUPABASE_ANON_KEY ?? '').trim();
+  if (url && anonKey && isValidHttpUrl(url)) {
+    return { url, anonKey };
+  }
+  return null;
 }
 
 function createTypedSupabaseClient(url, anonKey) {
@@ -166,12 +182,18 @@ function loadSupabaseScriptAsync() {
 
 async function getSupabaseClientAsync() {
   if (cachedSupabase !== undefined) return cachedSupabase;
-  if (isStaticOnlyHost()) {
-    cachedSupabase = null;
-    return null;
-  }
   if (!supabaseInitPromise) {
     supabaseInitPromise = (async () => {
+      const staticCfg = resolveStaticSupabaseConfig();
+      if (staticCfg) {
+        await loadSupabaseScriptAsync();
+        cachedSupabase = createTypedSupabaseClient(staticCfg.url, staticCfg.anonKey);
+        if (cachedSupabase) return cachedSupabase;
+      }
+      if (isStaticOnlyHost()) {
+        cachedSupabase = null;
+        return null;
+      }
       try {
         const res = await fetch('./api/supabase-config', { cache: 'no-store' });
         if (!res.ok) {
@@ -302,7 +324,13 @@ export function createSyncClient(options) {
   let supabaseChannel = null;
   let supabaseJoined = false;
   let supabaseExpiryTimer = null;
+  let supabasePollTimer = null;
+  let visibilityHandler = null;
+  let lastRealtimeMsgAt = Date.now();
+  let lastPollAt = 0;
   let pendingAudioQueue = [];
+  let pendingBroadcastQueue = [];
+  const knownDbUpdatedAtIsos = new Set();
   let inFlightMutations = 0;
   let mutationChain = Promise.resolve();
   let latestRawSnapshot = createEmptyRoomSnapshot();
@@ -311,6 +339,15 @@ export function createSyncClient(options) {
 
   function useEngineMode() {
     return Boolean(supabaseClient || staticBroadcastMode);
+  }
+
+  function rememberDbUpdatedIso(iso) {
+    if (typeof iso !== 'string' || !iso) return;
+    if (knownDbUpdatedAtIsos.size > 60) {
+      const first = knownDbUpdatedAtIsos.values().next().value;
+      if (first !== undefined) knownDbUpdatedAtIsos.delete(first);
+    }
+    knownDbUpdatedAtIsos.add(iso);
   }
 
   const channel =
@@ -346,6 +383,17 @@ export function createSyncClient(options) {
     if (supabaseExpiryTimer !== null) {
       window.clearTimeout(supabaseExpiryTimer);
       supabaseExpiryTimer = null;
+    }
+  }
+
+  function clearSupabasePollTimer() {
+    if (supabasePollTimer !== null) {
+      window.clearInterval(supabasePollTimer);
+      supabasePollTimer = null;
+    }
+    if (visibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', visibilityHandler);
+      visibilityHandler = null;
     }
   }
 
@@ -403,6 +451,110 @@ export function createSyncClient(options) {
     scheduleSupabaseExpiry(snapshot);
   }
 
+  function applyIncomingMonitorPatch(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    lastRealtimeMsgAt = Date.now();
+    rememberDbUpdatedIso(payload.updated_at);
+
+    if (payload.snapshot && typeof payload.snapshot === 'object') {
+      const prev = latestRawSnapshot;
+      const incoming = payload.snapshot;
+      const mergedRaw = {
+        ...prev,
+        monitorData: incoming.monitorData ?? prev.monitorData,
+        roundControl: incoming.roundControl ?? prev.roundControl,
+        veDichState: incoming.veDichState ?? prev.veDichState,
+        chpState: incoming.chpState ?? prev.chpState,
+        updatedAt: Math.max(prev.updatedAt || 0, Number(incoming.updatedAt) || Date.now()),
+      };
+      applyHydratedSnapshot(normalizeRoomSnapshot(mergedRaw, prev));
+      return;
+    }
+
+    const prev = latestRawSnapshot;
+    const parsedTs =
+      typeof payload.updatedAt === 'number'
+        ? payload.updatedAt
+        : Date.parse(payload.updated_at);
+    const nextUpdatedAt = Number.isFinite(parsedTs) ? parsedTs : Date.now();
+    const mergedRaw = {
+      ...prev,
+      monitorData: payload.monitor_data ?? payload.monitorData ?? prev.monitorData,
+      roundControl: payload.round_control ?? payload.roundControl ?? prev.roundControl,
+      veDichState: payload.ve_dich_state ?? payload.veDichState ?? prev.veDichState,
+      chpState: payload.chp_state ?? payload.chpState ?? prev.chpState,
+      updatedAt: Math.max(prev.updatedAt || 0, nextUpdatedAt),
+    };
+
+    if (payload.kind === 'answer' && payload.round && payload.entry && typeof payload.entry === 'object') {
+      const r = payload.round;
+      if (r === 'round2' || r === 'round3' || r === 'round4') {
+        const curList = [...(mergedRaw.monitorData?.answers?.[r] ?? [])];
+        const eIdx = curList.findIndex((a) => Number(a.playerIndex) === Number(payload.entry.playerIndex));
+        if (eIdx >= 0) curList[eIdx] = payload.entry;
+        else curList.push(payload.entry);
+        mergedRaw.monitorData = {
+          ...mergedRaw.monitorData,
+          answers: { ...mergedRaw.monitorData.answers, [r]: curList },
+        };
+      }
+    } else if (payload.kind === 'buzz' && payload.round && payload.entry && typeof payload.entry === 'object') {
+      const r = payload.round;
+      if (r === 'round1' || r === 'round2' || r === 'round4' || r === 'chp') {
+        const curList = [...(mergedRaw.monitorData?.buzzes?.[r] ?? [])];
+        if (!curList.some((b) => Number(b.playerIndex) === Number(payload.entry.playerIndex))) {
+          curList.push(payload.entry);
+        }
+        mergedRaw.monitorData = {
+          ...mergedRaw.monitorData,
+          buzzes: { ...mergedRaw.monitorData.buzzes, [r]: curList },
+        };
+      }
+    }
+
+    applyHydratedSnapshot(normalizeRoomSnapshot(mergedRaw, prev));
+  }
+
+  function applyIncomingStateSync(payload) {
+    if (!payload || typeof payload !== 'object' || isController) return;
+    lastRealtimeMsgAt = Date.now();
+    rememberDbUpdatedIso(payload.updated_at);
+    const prev = latestRawSnapshot;
+    const rowLike = {
+      current_view: payload.current_view ?? prev.view,
+      show_data: payload.show_data ?? prev.showData,
+      monitor_data: payload.monitor_data ?? prev.monitorData,
+      round_control: payload.round_control ?? prev.roundControl,
+      khoi_dong_state: payload.khoi_dong_state ?? prev.khoiDongState,
+      vcnv_state: payload.vcnv_state ?? prev.vcnvState,
+      tang_toc_state: payload.tang_toc_state ?? prev.tangTocState,
+      ve_dich_state: payload.ve_dich_state ?? prev.veDichState,
+      chp_state: payload.chp_state ?? prev.chpState,
+      updated_at: payload.updated_at ?? new Date().toISOString(),
+    };
+    applyHydratedSnapshot(rowToSnapshot(rowLike, prev));
+    if (payload.show_data_changed && supabaseClient) {
+      void supabaseClient
+        .from('olympia_rooms')
+        .select('show_data,updated_at')
+        .eq('room_id', roomChannelKey)
+        .maybeSingle()
+        .then(({ data }) => {
+          if (destroyed || !data || !data.show_data) return;
+          applyHydratedSnapshot(
+            normalizeRoomSnapshot(
+              {
+                ...latestRawSnapshot,
+                showData: data.show_data,
+                updatedAt: Date.parse(data.updated_at) || Date.now(),
+              },
+              latestRawSnapshot,
+            ),
+          );
+        });
+    }
+  }
+
   function buildSupabasePatch(prev, next) {
     const patch = { updated_at: new Date().toISOString() };
     if (prev.view !== next.view) patch.current_view = next.view;
@@ -415,6 +567,43 @@ export function createSyncClient(options) {
     if (prev.veDichState !== next.veDichState) patch.ve_dich_state = next.veDichState;
     if (prev.chpState !== next.chpState) patch.chp_state = next.chpState;
     return patch;
+  }
+
+  function buildBroadcastStateSync(patch) {
+    const syncPayload = { updated_at: patch.updated_at };
+    if ('current_view' in patch) syncPayload.current_view = patch.current_view;
+    if ('monitor_data' in patch) syncPayload.monitor_data = patch.monitor_data;
+    if ('round_control' in patch) syncPayload.round_control = patch.round_control;
+    if ('khoi_dong_state' in patch) syncPayload.khoi_dong_state = patch.khoi_dong_state;
+    if ('vcnv_state' in patch) syncPayload.vcnv_state = patch.vcnv_state;
+    if ('tang_toc_state' in patch) syncPayload.tang_toc_state = patch.tang_toc_state;
+    if ('ve_dich_state' in patch) syncPayload.ve_dich_state = patch.ve_dich_state;
+    if ('chp_state' in patch) syncPayload.chp_state = patch.chp_state;
+    if ('show_data' in patch) {
+      try {
+        const serialized = JSON.stringify(patch.show_data);
+        if (serialized.length <= 90000) {
+          syncPayload.show_data = patch.show_data;
+        } else {
+          syncPayload.show_data_changed = true;
+        }
+      } catch {
+        syncPayload.show_data_changed = true;
+      }
+    }
+    return syncPayload;
+  }
+
+  function sendSupabaseBroadcast(event, payload) {
+    if (supabaseChannel && supabaseJoined) {
+      void supabaseChannel.send({
+        type: 'broadcast',
+        event,
+        payload,
+      });
+    } else if (supabaseClient) {
+      pendingBroadcastQueue = [...pendingBroadcastQueue.slice(-15), { event, payload }];
+    }
   }
 
   async function queueSupabaseMutation(reducer) {
@@ -438,8 +627,10 @@ export function createSyncClient(options) {
       const patch = buildSupabasePatch(prev, next);
       if (Object.keys(patch).length <= 1) return;
 
+      rememberDbUpdatedIso(patch.updated_at);
       inFlightMutations += 1;
       applyHydratedSnapshot(next);
+      const syncPayload = buildBroadcastStateSync(patch);
       try {
         const { error } = await sb
           .from('olympia_rooms')
@@ -447,6 +638,8 @@ export function createSyncClient(options) {
           .eq('room_id', roomChannelKey);
         if (error) {
           console.error('Supabase update failed:', error.message);
+        } else {
+          sendSupabaseBroadcast('state:sync', syncPayload);
         }
       } finally {
         inFlightMutations = Math.max(0, inFlightMutations - 1);
@@ -582,7 +775,27 @@ export function createSyncClient(options) {
       }
     }
 
+    rememberDbUpdatedIso(rowData.updated_at);
     applyHydratedSnapshot(snapshot);
+
+    async function reconcileSupabaseRow(includeShowData = false) {
+      if (destroyed || !supabaseClient || inFlightMutations > 0) return;
+      lastPollAt = Date.now();
+      const cols = includeShowData
+        ? '*'
+        : 'current_view,monitor_data,round_control,khoi_dong_state,vcnv_state,tang_toc_state,ve_dich_state,chp_state,updated_at';
+      const { data: latestRow, error: pollError } = await sb
+        .from('olympia_rooms')
+        .select(cols)
+        .eq('room_id', roomChannelKey)
+        .maybeSingle();
+      if (destroyed || pollError || !latestRow || inFlightMutations > 0) return;
+      if (latestRow.updated_at && knownDbUpdatedAtIsos.has(latestRow.updated_at)) {
+        return;
+      }
+      rememberDbUpdatedIso(latestRow.updated_at);
+      applyHydratedSnapshot(rowToSnapshot(latestRow, latestRawSnapshot));
+    }
 
     const presenceKey = `${screen}-${Math.random().toString(36).slice(2, 10)}`;
     const rtChannel = sb.channel(`olympia-room:${roomChannelKey}`, {
@@ -603,10 +816,30 @@ export function createSyncClient(options) {
           filter: `room_id=eq.${roomChannelKey}`,
         },
         (payload) => {
-          if (destroyed || !payload.new || inFlightMutations > 0) return;
+          if (destroyed || !payload.new) return;
+          lastRealtimeMsgAt = Date.now();
+          if (payload.new.updated_at && knownDbUpdatedAtIsos.has(payload.new.updated_at)) {
+            return;
+          }
+          rememberDbUpdatedIso(payload.new.updated_at);
+          if (inFlightMutations > 0) {
+            applyIncomingMonitorPatch({
+              monitor_data: payload.new.monitor_data,
+              updated_at: payload.new.updated_at,
+            });
+            return;
+          }
           applyHydratedSnapshot(rowToSnapshot(payload.new, latestRawSnapshot));
         },
       )
+      .on('broadcast', { event: 'state:sync' }, ({ payload }) => {
+        if (destroyed) return;
+        applyIncomingStateSync(payload);
+      })
+      .on('broadcast', { event: 'monitor:sync' }, ({ payload }) => {
+        if (destroyed) return;
+        applyIncomingMonitorPatch(payload);
+      })
       .on('broadcast', { event: 'audio:command' }, ({ payload }) => {
         if (destroyed || !canPlayAudio || !payload || typeof payload !== 'object') return;
         if (payload.command && typeof payload.command === 'object') {
@@ -621,8 +854,20 @@ export function createSyncClient(options) {
         if (destroyed) return;
         if (status === 'SUBSCRIBED') {
           supabaseJoined = true;
+          lastRealtimeMsgAt = Date.now();
           emitState({ connected: true });
           await rtChannel.track({ screen });
+          if (pendingBroadcastQueue.length > 0) {
+            const flushSync = [...pendingBroadcastQueue];
+            pendingBroadcastQueue = [];
+            for (const item of flushSync) {
+              void rtChannel.send({
+                type: 'broadcast',
+                event: item.event,
+                payload: item.payload,
+              });
+            }
+          }
           if (pendingAudioQueue.length > 0) {
             const flush = [...pendingAudioQueue];
             pendingAudioQueue = [];
@@ -639,6 +884,36 @@ export function createSyncClient(options) {
           emitState({ connected: false });
         }
       });
+
+    clearSupabasePollTimer();
+    supabasePollTimer = window.setInterval(() => {
+      if (destroyed || inFlightMutations > 0) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      const now = Date.now();
+      const rc = latestRawSnapshot.roundControl;
+      const anyRoundOpen = Boolean(
+        rc?.answerUnlocked?.round2 ||
+        rc?.answerUnlocked?.round3 ||
+        rc?.answerUnlocked?.round4 ||
+        rc?.buzzUnlocked?.round1 ||
+        rc?.buzzUnlocked?.round2 ||
+        rc?.buzzUnlocked?.round4 ||
+        rc?.buzzUnlocked?.chp,
+      );
+      const staleMs = !supabaseJoined ? 1400 : anyRoundOpen ? 1800 : 4500;
+      if (now - lastRealtimeMsgAt >= staleMs && now - lastPollAt >= staleMs) {
+        void reconcileSupabaseRow(!supabaseJoined);
+      }
+    }, 1000);
+
+    if (typeof document !== 'undefined') {
+      visibilityHandler = () => {
+        if (!document.hidden && !destroyed) {
+          void reconcileSupabaseRow(false);
+        }
+      };
+      document.addEventListener('visibilitychange', visibilityHandler);
+    }
   }
 
   function applyRemoteView(view, updatedAt) {
@@ -924,6 +1199,8 @@ export function createSyncClient(options) {
       const payload = event.data;
       if (payload?.type === 'snapshot:update' && payload.snapshot) {
         applyHydratedSnapshot(normalizeRoomSnapshot(payload.snapshot, latestRawSnapshot));
+      } else if (payload?.type === 'monitor:sync') {
+        applyIncomingMonitorPatch(payload);
       } else if (payload?.type === 'snapshot:request' && isController && staticBroadcastMode) {
         channel?.postMessage({ type: 'snapshot:update', snapshot: latestRawSnapshot });
       } else if (payload?.type === 'view:changed') {
@@ -1028,39 +1305,352 @@ export function createSyncClient(options) {
     },
     submitAnswer(round, playerIndex, answer) {
       const upperStr = String(answer ?? '').toUpperCase();
+      const boundIdx = getPlayerIndexFromScreen(screen);
+      const targetIndex = boundIdx !== null ? boundIdx : playerIndex;
       if (supabaseClient) {
-        const boundIdx = getPlayerIndexFromScreen(screen);
-        void supabaseClient.rpc('submit_player_answer', {
-          p_room_id: roomChannelKey,
-          p_player_index: boundIdx !== null ? boundIdx : playerIndex,
-          p_pin: activeAuth ?? '',
-          p_round: round,
-          p_answer: upperStr,
+        const sb = supabaseClient;
+        mutationChain = mutationChain.then(async () => {
+          if (destroyed) return;
+          const startedAt = Date.now();
+          const openedAt = latestRawSnapshot.roundControl?.answerOpenedAt?.[round];
+          const clientTimeMs =
+            typeof openedAt === 'number' && Number.isFinite(openedAt)
+              ? Math.max(0, Math.round(startedAt - openedAt))
+              : 0;
+
+          inFlightMutations += 1;
+          try {
+            let rpcOk = false;
+            let shouldFallbackDirect = false;
+            const { data: rpcData, error: rpcError } = await sb.rpc('submit_player_answer', {
+              p_room_id: roomChannelKey,
+              p_player_index: targetIndex,
+              p_pin: activeAuth ?? '',
+              p_round: round,
+              p_answer: upperStr,
+            });
+
+            if (rpcError) {
+              shouldFallbackDirect = true;
+            } else if (rpcData && typeof rpcData === 'object') {
+              if (rpcData.ok === true) {
+                rpcOk = true;
+              } else if (rpcData.ok === false) {
+                const errCode = String(rpcData.error || '');
+                if (
+                  roomChannelKey === 'default' &&
+                  (errCode === 'not-found' || errCode === 'auth-required' || errCode === 'invalid-auth')
+                ) {
+                  shouldFallbackDirect = true;
+                }
+              }
+            }
+
+            const { data: freshRow, error: fetchError } = await sb
+              .from('olympia_rooms')
+              .select('current_view,show_data,monitor_data,round_control,vcnv_state,ve_dich_state,chp_state,updated_at')
+              .eq('room_id', roomChannelKey)
+              .maybeSingle();
+
+            if (destroyed) return;
+
+            const baseSnap =
+              !fetchError && freshRow
+                ? rowToSnapshot(freshRow, latestRawSnapshot)
+                : latestRawSnapshot;
+
+            if (rpcOk && !fetchError && freshRow) {
+              const stored = baseSnap.monitorData?.answers?.[round]?.find(
+                (a) => a.playerIndex === targetIndex,
+              );
+              if (stored && stored.answer === upperStr) {
+                rememberDbUpdatedIso(freshRow.updated_at);
+                applyHydratedSnapshot(baseSnap);
+                const syncPayload = {
+                  kind: 'answer',
+                  round,
+                  entry: stored,
+                  monitor_data: baseSnap.monitorData,
+                  round_control: baseSnap.roundControl,
+                  updated_at: freshRow.updated_at || new Date().toISOString(),
+                };
+                sendSupabaseBroadcast('monitor:sync', syncPayload);
+                channel?.postMessage({ type: 'monitor:sync', ...syncPayload });
+                return;
+              }
+              shouldFallbackDirect = true;
+            } else if (!rpcError && !rpcOk && !shouldFallbackDirect && (rpcData == null || rpcData?.ok !== false)) {
+              const stored = baseSnap.monitorData?.answers?.[round]?.find(
+                (a) => a.playerIndex === targetIndex && a.answer === upperStr,
+              );
+              if (stored && !fetchError && freshRow) {
+                rememberDbUpdatedIso(freshRow.updated_at);
+                applyHydratedSnapshot(baseSnap);
+                const syncPayload = {
+                  kind: 'answer',
+                  round,
+                  entry: stored,
+                  monitor_data: baseSnap.monitorData,
+                  round_control: baseSnap.roundControl,
+                  updated_at: freshRow.updated_at || new Date().toISOString(),
+                };
+                sendSupabaseBroadcast('monitor:sync', syncPayload);
+                channel?.postMessage({ type: 'monitor:sync', ...syncPayload });
+                return;
+              }
+              shouldFallbackDirect = true;
+            } else if (!shouldFallbackDirect) {
+              if (!fetchError && freshRow) {
+                rememberDbUpdatedIso(freshRow.updated_at);
+                applyHydratedSnapshot(baseSnap);
+              }
+              return;
+            }
+
+            if (shouldFallbackDirect) {
+              const res = applyPlayerAnswer(baseSnap, round, targetIndex, upperStr, clientTimeMs, Date.now());
+              if (!res.changed) {
+                if (!fetchError && freshRow) applyHydratedSnapshot(baseSnap);
+                return;
+              }
+              const updatedIso = new Date(res.next.updatedAt).toISOString();
+              const patch = {
+                monitor_data: res.next.monitorData,
+                updated_at: updatedIso,
+              };
+              const { error: updErr } = await sb
+                .from('olympia_rooms')
+                .update(patch)
+                .eq('room_id', roomChannelKey);
+              if (!updErr) {
+                rememberDbUpdatedIso(updatedIso);
+                applyHydratedSnapshot(res.next);
+                const entry = res.next.monitorData.answers[round]?.find(
+                  (a) => a.playerIndex === targetIndex,
+                );
+                const syncPayload = {
+                  kind: 'answer',
+                  round,
+                  entry,
+                  monitor_data: res.next.monitorData,
+                  round_control: res.next.roundControl,
+                  updated_at: updatedIso,
+                };
+                sendSupabaseBroadcast('monitor:sync', syncPayload);
+                channel?.postMessage({ type: 'monitor:sync', ...syncPayload });
+              } else {
+                console.error('Supabase answer update failed:', updErr.message);
+              }
+            }
+          } finally {
+            inFlightMutations = Math.max(0, inFlightMutations - 1);
+          }
         });
         return;
       }
-      if (staticBroadcastMode) return;
+      if (staticBroadcastMode) {
+        mutationChain = mutationChain.then(() => {
+          if (destroyed) return;
+          const res = applyPlayerAnswer(
+            latestRawSnapshot,
+            round,
+            targetIndex,
+            upperStr,
+            undefined,
+            Date.now(),
+          );
+          if (!res.changed) return;
+          applyHydratedSnapshot(res.next);
+          channel?.postMessage({ type: 'monitor:sync', snapshot: res.next });
+        });
+        return;
+      }
       sendWs({ type: 'monitor:answer', round, playerIndex, answer: upperStr });
     },
     pressBuzz(round, playerIndex) {
+      const boundIdx = getPlayerIndexFromScreen(screen);
+      const targetIndex = boundIdx !== null ? boundIdx : playerIndex;
       if (supabaseClient) {
-        const boundIdx = getPlayerIndexFromScreen(screen);
-        void supabaseClient
-          .rpc('press_player_buzz', {
-            p_room_id: roomChannelKey,
-            p_player_index: boundIdx !== null ? boundIdx : playerIndex,
-            p_pin: activeAuth ?? '',
-            p_round: round,
-          })
-          .then(({ data }) => {
-            if (!data?.ok || !Array.isArray(data.audioCommands)) return;
-            for (const cmd of data.audioCommands) {
-              if (cmd && typeof cmd === 'object') broadcastSupabaseAudio(cmd);
+        const sb = supabaseClient;
+        mutationChain = mutationChain.then(async () => {
+          if (destroyed) return;
+          const startedAt = Date.now();
+          const openedAt = latestRawSnapshot.roundControl?.buzzOpenedAt?.[round];
+          const clientTimeMs =
+            typeof openedAt === 'number' && Number.isFinite(openedAt)
+              ? Math.max(0, Math.round(startedAt - openedAt))
+              : 0;
+
+          inFlightMutations += 1;
+          try {
+            let rpcOk = false;
+            let shouldFallbackDirect = false;
+            const { data: rpcData, error: rpcError } = await sb.rpc('press_player_buzz', {
+              p_room_id: roomChannelKey,
+              p_player_index: targetIndex,
+              p_pin: activeAuth ?? '',
+              p_round: round,
+            });
+
+            if (rpcError) {
+              shouldFallbackDirect = true;
+            } else if (rpcData && typeof rpcData === 'object') {
+              if (rpcData.ok === true) {
+                rpcOk = true;
+              } else if (rpcData.ok === false) {
+                const errCode = String(rpcData.error || '');
+                if (
+                  roomChannelKey === 'default' &&
+                  (errCode === 'not-found' || errCode === 'auth-required' || errCode === 'invalid-auth')
+                ) {
+                  shouldFallbackDirect = true;
+                }
+              }
             }
-          });
+
+            if (rpcOk && Array.isArray(rpcData?.audioCommands)) {
+              for (const cmd of rpcData.audioCommands) {
+                if (cmd && typeof cmd === 'object') broadcastSupabaseAudio(cmd);
+              }
+            }
+
+            const { data: freshRow, error: fetchError } = await sb
+              .from('olympia_rooms')
+              .select('current_view,show_data,monitor_data,round_control,vcnv_state,ve_dich_state,chp_state,updated_at')
+              .eq('room_id', roomChannelKey)
+              .maybeSingle();
+
+            if (destroyed) return;
+
+            const baseSnap =
+              !fetchError && freshRow
+                ? rowToSnapshot(freshRow, latestRawSnapshot)
+                : latestRawSnapshot;
+
+            if (rpcOk && !fetchError && freshRow) {
+              const stored = baseSnap.monitorData?.buzzes?.[round]?.find(
+                (b) => b.playerIndex === targetIndex,
+              );
+              if (stored) {
+                rememberDbUpdatedIso(freshRow.updated_at);
+                applyHydratedSnapshot(baseSnap);
+                const syncPayload = {
+                  kind: 'buzz',
+                  round,
+                  entry: stored,
+                  monitor_data: baseSnap.monitorData,
+                  round_control: baseSnap.roundControl,
+                  ve_dich_state: baseSnap.veDichState,
+                  chp_state: baseSnap.chpState,
+                  updated_at: freshRow.updated_at || new Date().toISOString(),
+                };
+                sendSupabaseBroadcast('monitor:sync', syncPayload);
+                channel?.postMessage({ type: 'monitor:sync', ...syncPayload });
+                return;
+              }
+              shouldFallbackDirect = true;
+            } else if (!rpcError && !rpcOk && !shouldFallbackDirect && (rpcData == null || rpcData?.ok !== false)) {
+              const stored = baseSnap.monitorData?.buzzes?.[round]?.find(
+                (b) => b.playerIndex === targetIndex,
+              );
+              if (stored && !fetchError && freshRow) {
+                rememberDbUpdatedIso(freshRow.updated_at);
+                applyHydratedSnapshot(baseSnap);
+                const syncPayload = {
+                  kind: 'buzz',
+                  round,
+                  entry: stored,
+                  monitor_data: baseSnap.monitorData,
+                  round_control: baseSnap.roundControl,
+                  ve_dich_state: baseSnap.veDichState,
+                  chp_state: baseSnap.chpState,
+                  updated_at: freshRow.updated_at || new Date().toISOString(),
+                };
+                sendSupabaseBroadcast('monitor:sync', syncPayload);
+                channel?.postMessage({ type: 'monitor:sync', ...syncPayload });
+                return;
+              }
+              shouldFallbackDirect = true;
+            } else if (!shouldFallbackDirect) {
+              if (!fetchError && freshRow) {
+                rememberDbUpdatedIso(freshRow.updated_at);
+                applyHydratedSnapshot(baseSnap);
+              }
+              return;
+            }
+
+            if (shouldFallbackDirect) {
+              const res = applyPlayerBuzz(baseSnap, round, targetIndex, clientTimeMs, Date.now());
+              if (!res.changed) {
+                if (!fetchError && freshRow) applyHydratedSnapshot(baseSnap);
+                return;
+              }
+              const updatedIso = new Date(res.next.updatedAt).toISOString();
+              const patch = {
+                monitor_data: res.next.monitorData,
+                round_control: res.next.roundControl,
+                updated_at: updatedIso,
+              };
+              if (res.next.veDichState !== baseSnap.veDichState) {
+                patch.ve_dich_state = res.next.veDichState;
+              }
+              if (res.next.chpState !== baseSnap.chpState) {
+                patch.chp_state = res.next.chpState;
+              }
+              const { error: updErr } = await sb
+                .from('olympia_rooms')
+                .update(patch)
+                .eq('room_id', roomChannelKey);
+              if (!updErr) {
+                rememberDbUpdatedIso(updatedIso);
+                applyHydratedSnapshot(res.next);
+                const entry = res.next.monitorData.buzzes[round]?.find(
+                  (b) => b.playerIndex === targetIndex,
+                );
+                const syncPayload = {
+                  kind: 'buzz',
+                  round,
+                  entry,
+                  monitor_data: res.next.monitorData,
+                  round_control: res.next.roundControl,
+                  ve_dich_state: res.next.veDichState,
+                  chp_state: res.next.chpState,
+                  updated_at: updatedIso,
+                };
+                sendSupabaseBroadcast('monitor:sync', syncPayload);
+                channel?.postMessage({ type: 'monitor:sync', ...syncPayload });
+                for (const cmd of res.audioCommands) {
+                  broadcastSupabaseAudio(cmd);
+                }
+              } else {
+                console.error('Supabase buzz update failed:', updErr.message);
+              }
+            }
+          } finally {
+            inFlightMutations = Math.max(0, inFlightMutations - 1);
+          }
+        });
         return;
       }
-      if (staticBroadcastMode) return;
+      if (staticBroadcastMode) {
+        mutationChain = mutationChain.then(() => {
+          if (destroyed) return;
+          const res = applyPlayerBuzz(
+            latestRawSnapshot,
+            round,
+            targetIndex,
+            undefined,
+            Date.now(),
+          );
+          if (!res.changed) return;
+          applyHydratedSnapshot(res.next);
+          channel?.postMessage({ type: 'monitor:sync', snapshot: res.next });
+          for (const cmd of res.audioCommands) {
+            broadcastSupabaseAudio(cmd);
+          }
+        });
+        return;
+      }
       sendWs({ type: 'monitor:buzz', round, playerIndex });
     },
     clearMonitor(target, round) {
@@ -1582,6 +2172,7 @@ export function createSyncClient(options) {
       destroyed = true;
       clearTimers();
       clearSupabaseExpiryTimer();
+      clearSupabasePollTimer();
       if (supabaseClient && supabaseChannel) {
         void supabaseClient.removeChannel(supabaseChannel);
         supabaseChannel = null;
