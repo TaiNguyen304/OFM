@@ -2,6 +2,7 @@ import './page-guard.js';
 import { attachAutoFitStatus } from './autofit.js';
 import { createSyncClient, getUrlRoomParams } from './realtime-client.js';
 import { renderRoomErrorScreen } from './room-error-overlay.js';
+import { SUPABASE_ANON_KEY, SUPABASE_URL } from './supabase-config.js';
 import { ViewerStageController } from './viewer-stage.js';
 import {
   DEFAULT_VIEW,
@@ -18,6 +19,13 @@ import {
   getViewLabel,
   getViewRounds,
 } from './views.js';
+
+if (typeof window !== 'undefined' && SUPABASE_URL && SUPABASE_ANON_KEY) {
+  window.__OLYMPIA_SUPABASE__ = window.__OLYMPIA_SUPABASE__ || {
+    url: SUPABASE_URL,
+    anonKey: SUPABASE_ANON_KEY,
+  };
+}
 
 const playerIndex = Math.max(0, Math.min(4, Number(document.body.dataset.playerIndex || '0') || 0));
 const screenId = `Player${playerIndex + 1}`;
@@ -50,6 +58,12 @@ let currentIsAnswerOpen = false;
 let currentAnswerRound = null;
 let currentBuzzRound = null;
 let currentCanPressBuzz = false;
+let answerSubmitPending = false;
+let answerSubmitError = '';
+let answerSubmitToken = 0;
+let buzzSubmitPending = false;
+let buzzSubmitError = '';
+let buzzSubmitToken = 0;
 
 let syncState = {
   roomId: activeRoomId,
@@ -79,14 +93,84 @@ function formatTimeMs(ms) {
 
 function handleSendAnswer() {
   if (!currentAnswerRound || !currentIsAnswerOpen || !answerInputEl) return;
+  isComposing = false;
+  const targetRound = currentAnswerRound;
   const upperString = String(answerInputEl.value || '').toUpperCase();
-  client?.submitAnswer(currentAnswerRound, playerIndex, upperString);
   answerInputEl.value = '';
+  answerSubmitError = '';
+  answerSubmitPending = true;
+  answerSubmitToken += 1;
+  const token = answerSubmitToken;
+  const pendingTimer = window.setTimeout(() => {
+    if (answerSubmitToken === token && answerSubmitPending) {
+      updateUi();
+    }
+  }, 90);
+  const resPromise = client?.submitAnswer(targetRound, playerIndex, upperString);
+  if (resPromise && typeof resPromise.then === 'function') {
+    void resPromise
+      .then((res) => {
+        window.clearTimeout(pendingTimer);
+        if (answerSubmitToken !== token) return;
+        answerSubmitPending = false;
+        if (res && res.ok === false) {
+          answerSubmitError = res.error || 'Không gửi được đáp án';
+          if (
+            answerInputEl &&
+            answerInputEl.value === '' &&
+            currentIsAnswerOpen &&
+            currentAnswerRound === targetRound &&
+            upperString
+          ) {
+            answerInputEl.value = upperString;
+          }
+        } else {
+          answerSubmitError = '';
+        }
+        updateUi();
+      })
+      .catch(() => {
+        window.clearTimeout(pendingTimer);
+        if (answerSubmitToken !== token) return;
+        answerSubmitPending = false;
+        answerSubmitError = 'Lỗi kết nối khi gửi đáp án';
+        updateUi();
+      });
+  } else {
+    window.clearTimeout(pendingTimer);
+    answerSubmitPending = false;
+  }
 }
 
 function handlePressBuzz() {
   if (!currentBuzzRound || !currentCanPressBuzz) return;
-  client?.pressBuzz(currentBuzzRound, playerIndex);
+  const targetRound = currentBuzzRound;
+  buzzSubmitError = '';
+  buzzSubmitPending = true;
+  buzzSubmitToken += 1;
+  const token = buzzSubmitToken;
+  const resPromise = client?.pressBuzz(targetRound, playerIndex);
+  if (resPromise && typeof resPromise.then === 'function') {
+    void resPromise
+      .then((res) => {
+        if (buzzSubmitToken !== token) return;
+        buzzSubmitPending = false;
+        if (res && res.ok === false) {
+          buzzSubmitError = res.error || 'Không bấm được chuông';
+        } else {
+          buzzSubmitError = '';
+        }
+        updateUi();
+      })
+      .catch(() => {
+        if (buzzSubmitToken !== token) return;
+        buzzSubmitPending = false;
+        buzzSubmitError = 'Lỗi kết nối khi bấm chuông';
+        updateUi();
+      });
+  } else {
+    buzzSubmitPending = false;
+  }
 }
 
 function unmountLayout() {
@@ -175,7 +259,13 @@ function mountLayout() {
       }
     }
   });
+  answerInputEl.addEventListener('blur', () => {
+    isComposing = false;
+  });
   answerInputEl.addEventListener('input', () => {
+    if (answerSubmitError) {
+      answerSubmitError = '';
+    }
     if (isComposing) return;
     const start = answerInputEl.selectionStart;
     const end = answerInputEl.selectionEnd;
@@ -302,6 +392,8 @@ function updateUi() {
   if (prevView !== null && prevView !== view) {
     answerInputEl.value = '';
     isComposing = false;
+    answerSubmitError = '';
+    buzzSubmitError = '';
   } else if (!isAnswerOpen && myAnswerEntry === undefined && (prevIsAnswerOpen || prevMyAnswerSubmitted)) {
     answerInputEl.value = '';
     isComposing = false;
@@ -368,6 +460,11 @@ function updateUi() {
     }
   } else {
     answerStatusLines.push(isAnswerOpen ? 'Trạng thái: Đang mở' : 'Trạng thái: Đang khóa');
+    if (answerSubmitPending) {
+      answerStatusLines.push('Đang gửi đáp án...');
+    } else if (answerSubmitError) {
+      answerStatusLines.push(`Lỗi: ${answerSubmitError}`);
+    }
     if (myAnswerEntry !== undefined) {
       answerStatusLines.push(`Đã gửi: ${myAnswerEntry.answer.toUpperCase()}`);
       answerStatusLines.push(`Thời gian: ${formatTimeMs(myAnswerEntry.timeMs)}`);
@@ -392,6 +489,9 @@ function updateUi() {
     bellStatusLines.push(holderName ? `Đã có người bấm: ${holderName}` : 'Đã có người bấm chuông');
   } else {
     bellStatusLines.push(isBuzzOpen ? 'Chuông đang mở' : 'Chuông đang khóa');
+    if (buzzSubmitError && !myBuzzEntry) {
+      bellStatusLines.push(`Lỗi: ${buzzSubmitError}`);
+    }
     if (myBuzzEntry) {
       bellStatusLines.push(`Bạn đã bấm (${formatTimeMs(myBuzzEntry.timeMs)})`);
     } else if (buzzRound === 'round2') {

@@ -3,6 +3,7 @@ import { computeLiveCountdownMs } from './autofit.js';
 import { MediaViewController, syncDriveImageElement } from './media-view.js';
 import { createSyncClient, getUrlRoomParams } from './realtime-client.js';
 import { renderRoomErrorScreen } from './room-error-overlay.js';
+import { SUPABASE_ANON_KEY, SUPABASE_URL } from './supabase-config.js';
 import {
   DEFAULT_VIEW,
   KHOI_DONG_MAX_QUESTIONS,
@@ -24,6 +25,13 @@ import {
   getViewLabel,
   getViewRounds,
 } from './views.js';
+
+if (typeof window !== 'undefined' && SUPABASE_URL && SUPABASE_ANON_KEY) {
+  window.__OLYMPIA_SUPABASE__ = window.__OLYMPIA_SUPABASE__ || {
+    url: SUPABASE_URL,
+    anonKey: SUPABASE_ANON_KEY,
+  };
+}
 
 const root = document.getElementById('app');
 const initialRoomId = getUrlRoomParams().roomId;

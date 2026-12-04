@@ -327,7 +327,10 @@ export function createSyncClient(options) {
   let supabasePollTimer = null;
   let visibilityHandler = null;
   let lastRealtimeMsgAt = Date.now();
+  let lastMonitorSyncAt = Date.now();
   let lastPollAt = 0;
+  let fastReconcileTimer = null;
+  let reconcileFn = null;
   let pendingAudioQueue = [];
   let pendingBroadcastQueue = [];
   const knownDbUpdatedAtIsos = new Set();
@@ -339,6 +342,33 @@ export function createSyncClient(options) {
 
   function useEngineMode() {
     return Boolean(supabaseClient || staticBroadcastMode);
+  }
+
+  function scheduleFastReconcile(delayMs = 220) {
+    if (destroyed || !supabaseClient || !reconcileFn) return;
+    if (fastReconcileTimer !== null) {
+      window.clearTimeout(fastReconcileTimer);
+    }
+    fastReconcileTimer = window.setTimeout(() => {
+      fastReconcileTimer = null;
+      if (!destroyed && reconcileFn) {
+        void reconcileFn(false);
+      }
+    }, delayMs);
+  }
+
+  function hasSnapshotDiff(a, b, includeShowData = false) {
+    if (!a || !b) return true;
+    if (a.view !== b.view) return true;
+    if (JSON.stringify(a.monitorData) !== JSON.stringify(b.monitorData)) return true;
+    if (JSON.stringify(a.roundControl) !== JSON.stringify(b.roundControl)) return true;
+    if (JSON.stringify(a.khoiDongState) !== JSON.stringify(b.khoiDongState)) return true;
+    if (JSON.stringify(a.vcnvState) !== JSON.stringify(b.vcnvState)) return true;
+    if (JSON.stringify(a.tangTocState) !== JSON.stringify(b.tangTocState)) return true;
+    if (JSON.stringify(a.veDichState) !== JSON.stringify(b.veDichState)) return true;
+    if (JSON.stringify(a.chpState) !== JSON.stringify(b.chpState)) return true;
+    if (includeShowData && JSON.stringify(a.showData) !== JSON.stringify(b.showData)) return true;
+    return false;
   }
 
   function rememberDbUpdatedIso(iso) {
@@ -451,9 +481,41 @@ export function createSyncClient(options) {
     scheduleSupabaseExpiry(snapshot);
   }
 
+  function mergeAnswerLists(prevList, incomingList) {
+    const map = new Map();
+    for (const item of Array.isArray(prevList) ? prevList : []) {
+      if (item && typeof item === 'object') map.set(Number(item.playerIndex), item);
+    }
+    for (const item of Array.isArray(incomingList) ? incomingList : []) {
+      if (!item || typeof item !== 'object') continue;
+      const pIdx = Number(item.playerIndex);
+      const existing = map.get(pIdx);
+      if (!existing || Number(item.timestamp || 0) >= Number(existing.timestamp || 0)) {
+        map.set(pIdx, item);
+      }
+    }
+    return [...map.values()];
+  }
+
+  function mergeBuzzLists(prevList, incomingList) {
+    const map = new Map();
+    for (const item of Array.isArray(prevList) ? prevList : []) {
+      if (item && typeof item === 'object') map.set(Number(item.playerIndex), item);
+    }
+    for (const item of Array.isArray(incomingList) ? incomingList : []) {
+      if (!item || typeof item !== 'object') continue;
+      const pIdx = Number(item.playerIndex);
+      if (!map.has(pIdx)) {
+        map.set(pIdx, item);
+      }
+    }
+    return [...map.values()];
+  }
+
   function applyIncomingMonitorPatch(payload) {
     if (!payload || typeof payload !== 'object') return;
     lastRealtimeMsgAt = Date.now();
+    lastMonitorSyncAt = Date.now();
     rememberDbUpdatedIso(payload.updated_at);
 
     if (payload.snapshot && typeof payload.snapshot === 'object') {
@@ -477,40 +539,54 @@ export function createSyncClient(options) {
         ? payload.updatedAt
         : Date.parse(payload.updated_at);
     const nextUpdatedAt = Number.isFinite(parsedTs) ? parsedTs : Date.now();
-    const mergedRaw = {
-      ...prev,
-      monitorData: payload.monitor_data ?? payload.monitorData ?? prev.monitorData,
-      roundControl: payload.round_control ?? payload.roundControl ?? prev.roundControl,
-      veDichState: payload.ve_dich_state ?? payload.veDichState ?? prev.veDichState,
-      chpState: payload.chp_state ?? payload.chpState ?? prev.chpState,
-      updatedAt: Math.max(prev.updatedAt || 0, nextUpdatedAt),
-    };
+    const incomingRc = payload.round_control ?? payload.roundControl ?? prev.roundControl;
+    const incomingMon = payload.monitor_data ?? payload.monitorData;
+    let nextMonitorData = incomingMon ?? prev.monitorData;
 
     if (payload.kind === 'answer' && payload.round && payload.entry && typeof payload.entry === 'object') {
       const r = payload.round;
       if (r === 'round2' || r === 'round3' || r === 'round4') {
-        const curList = [...(mergedRaw.monitorData?.answers?.[r] ?? [])];
+        const sameSession =
+          prev.roundControl?.answerOpenedAt?.[r] === incomingRc?.answerOpenedAt?.[r];
+        const baseList = sameSession
+          ? mergeAnswerLists(prev.monitorData?.answers?.[r], incomingMon?.answers?.[r])
+          : [...(incomingMon?.answers?.[r] ?? prev.monitorData?.answers?.[r] ?? [])];
+        const curList = [...baseList];
         const eIdx = curList.findIndex((a) => Number(a.playerIndex) === Number(payload.entry.playerIndex));
         if (eIdx >= 0) curList[eIdx] = payload.entry;
         else curList.push(payload.entry);
-        mergedRaw.monitorData = {
-          ...mergedRaw.monitorData,
-          answers: { ...mergedRaw.monitorData.answers, [r]: curList },
+        nextMonitorData = {
+          ...(nextMonitorData || prev.monitorData),
+          answers: { ...(nextMonitorData?.answers || prev.monitorData?.answers), [r]: curList },
         };
       }
     } else if (payload.kind === 'buzz' && payload.round && payload.entry && typeof payload.entry === 'object') {
       const r = payload.round;
       if (r === 'round1' || r === 'round2' || r === 'round4' || r === 'chp') {
-        const curList = [...(mergedRaw.monitorData?.buzzes?.[r] ?? [])];
+        const sameSession =
+          prev.roundControl?.buzzOpenedAt?.[r] === incomingRc?.buzzOpenedAt?.[r];
+        const baseList = sameSession
+          ? mergeBuzzLists(prev.monitorData?.buzzes?.[r], incomingMon?.buzzes?.[r])
+          : [...(incomingMon?.buzzes?.[r] ?? prev.monitorData?.buzzes?.[r] ?? [])];
+        const curList = [...baseList];
         if (!curList.some((b) => Number(b.playerIndex) === Number(payload.entry.playerIndex))) {
           curList.push(payload.entry);
         }
-        mergedRaw.monitorData = {
-          ...mergedRaw.monitorData,
-          buzzes: { ...mergedRaw.monitorData.buzzes, [r]: curList },
+        nextMonitorData = {
+          ...(nextMonitorData || prev.monitorData),
+          buzzes: { ...(nextMonitorData?.buzzes || prev.monitorData?.buzzes), [r]: curList },
         };
       }
     }
+
+    const mergedRaw = {
+      ...prev,
+      monitorData: nextMonitorData,
+      roundControl: incomingRc,
+      veDichState: payload.ve_dich_state ?? payload.veDichState ?? prev.veDichState,
+      chpState: payload.chp_state ?? payload.chpState ?? prev.chpState,
+      updatedAt: Math.max(prev.updatedAt || 0, nextUpdatedAt),
+    };
 
     applyHydratedSnapshot(normalizeRoomSnapshot(mergedRaw, prev));
   }
@@ -518,6 +594,9 @@ export function createSyncClient(options) {
   function applyIncomingStateSync(payload) {
     if (!payload || typeof payload !== 'object' || isController) return;
     lastRealtimeMsgAt = Date.now();
+    if (payload.monitor_data !== undefined) {
+      lastMonitorSyncAt = Date.now();
+    }
     rememberDbUpdatedIso(payload.updated_at);
     const prev = latestRawSnapshot;
     const rowLike = {
@@ -556,7 +635,10 @@ export function createSyncClient(options) {
   }
 
   function buildSupabasePatch(prev, next) {
-    const patch = { updated_at: new Date().toISOString() };
+    const prevMs =
+      typeof prev?.updatedAt === 'number' && Number.isFinite(prev.updatedAt) ? prev.updatedAt : 0;
+    const nextMs = Math.max(Date.now(), prevMs + 1);
+    const patch = { updated_at: new Date(nextMs).toISOString() };
     if (prev.view !== next.view) patch.current_view = next.view;
     if (prev.showData !== next.showData) patch.show_data = next.showData;
     if (prev.monitorData !== next.monitorData) patch.monitor_data = next.monitorData;
@@ -610,7 +692,7 @@ export function createSyncClient(options) {
     const sb = supabaseClient;
     if ((!sb && !staticBroadcastMode) || destroyed) return;
 
-    mutationChain = mutationChain.then(async () => {
+    const task = mutationChain.then(async () => {
       if (destroyed) return;
       const nowMs = Date.now();
       const prev = latestRawSnapshot;
@@ -627,9 +709,11 @@ export function createSyncClient(options) {
       const patch = buildSupabasePatch(prev, next);
       if (Object.keys(patch).length <= 1) return;
 
+      const updatedTs = Date.parse(patch.updated_at);
+      const nextWithTs = Number.isFinite(updatedTs) ? { ...next, updatedAt: updatedTs } : next;
       rememberDbUpdatedIso(patch.updated_at);
       inFlightMutations += 1;
-      applyHydratedSnapshot(next);
+      applyHydratedSnapshot(nextWithTs);
       const syncPayload = buildBroadcastStateSync(patch);
       try {
         const { error } = await sb
@@ -640,13 +724,34 @@ export function createSyncClient(options) {
           console.error('Supabase update failed:', error.message);
         } else {
           sendSupabaseBroadcast('state:sync', syncPayload);
+          const lockedNow =
+            (prev.roundControl?.answerUnlocked?.round2 && !next.roundControl?.answerUnlocked?.round2) ||
+            (prev.roundControl?.answerUnlocked?.round3 && !next.roundControl?.answerUnlocked?.round3) ||
+            (prev.roundControl?.answerUnlocked?.round4 && !next.roundControl?.answerUnlocked?.round4);
+          const enteredAnswerReview =
+            (next.view === 'vuot-chuong-ngai-vat' &&
+              next.vcnvState?.subView === 'dap-an' &&
+              prev.vcnvState?.subView !== 'dap-an') ||
+            (next.view === 'tang-toc' &&
+              next.tangTocState?.subView === 'dap-an' &&
+              prev.tangTocState?.subView !== 'dap-an') ||
+            (next.view === 've-dich' &&
+              next.veDichState?.subView === 'dap-an' &&
+              prev.veDichState?.subView !== 'dap-an');
+          if (lockedNow || enteredAnswerReview) {
+            scheduleFastReconcile(220);
+          }
         }
       } finally {
         inFlightMutations = Math.max(0, inFlightMutations - 1);
       }
     });
 
-    await mutationChain;
+    mutationChain = task.catch((err) => {
+      console.error('Supabase mutation failed:', err);
+    });
+
+    await task;
   }
 
   function broadcastSupabaseAudio(command) {
@@ -721,7 +826,7 @@ export function createSyncClient(options) {
 
     if (!rowData && !rowError && roomChannelKey === 'default') {
       const defaults = createEmptyRoomSnapshot();
-      await sb.from('olympia_rooms').upsert(
+      const { error: upsertErr } = await sb.from('olympia_rooms').upsert(
         {
           room_id: 'default',
           current_view: defaults.view,
@@ -733,9 +838,13 @@ export function createSyncClient(options) {
           tang_toc_state: defaults.tangTocState,
           ve_dich_state: defaults.veDichState,
           chp_state: defaults.chpState,
+          updated_at: new Date().toISOString(),
         },
-        { onConflict: 'room_id' },
+        { onConflict: 'room_id', ignoreDuplicates: true },
       );
+      if (upsertErr) {
+        console.warn('Default room upsert warning:', upsertErr.message);
+      }
       const retry = await sb
         .from('olympia_rooms')
         .select('*')
@@ -790,12 +899,29 @@ export function createSyncClient(options) {
         .eq('room_id', roomChannelKey)
         .maybeSingle();
       if (destroyed || pollError || !latestRow || inFlightMutations > 0) return;
-      if (latestRow.updated_at && knownDbUpdatedAtIsos.has(latestRow.updated_at)) {
+      const candidate = rowToSnapshot(latestRow, latestRawSnapshot);
+      const changed = hasSnapshotDiff(candidate, latestRawSnapshot, includeShowData);
+      if (!changed && latestRow.updated_at && knownDbUpdatedAtIsos.has(latestRow.updated_at)) {
         return;
       }
       rememberDbUpdatedIso(latestRow.updated_at);
-      applyHydratedSnapshot(rowToSnapshot(latestRow, latestRawSnapshot));
+      if (changed) {
+        const monitorChanged =
+          JSON.stringify(candidate.monitorData) !== JSON.stringify(latestRawSnapshot.monitorData);
+        lastMonitorSyncAt = Date.now();
+        applyHydratedSnapshot(candidate);
+        if (isController && monitorChanged) {
+          sendSupabaseBroadcast('monitor:sync', {
+            monitor_data: candidate.monitorData,
+            round_control: candidate.roundControl,
+            ve_dich_state: candidate.veDichState,
+            chp_state: candidate.chpState,
+            updated_at: latestRow.updated_at || new Date().toISOString(),
+          });
+        }
+      }
     }
+    reconcileFn = reconcileSupabaseRow;
 
     const presenceKey = `${screen}-${Math.random().toString(36).slice(2, 10)}`;
     const rtChannel = sb.channel(`olympia-room:${roomChannelKey}`, {
@@ -818,18 +944,24 @@ export function createSyncClient(options) {
         (payload) => {
           if (destroyed || !payload.new) return;
           lastRealtimeMsgAt = Date.now();
-          if (payload.new.updated_at && knownDbUpdatedAtIsos.has(payload.new.updated_at)) {
+          const candidate = rowToSnapshot(payload.new, latestRawSnapshot);
+          const changed = hasSnapshotDiff(candidate, latestRawSnapshot, true);
+          if (!changed && payload.new.updated_at && knownDbUpdatedAtIsos.has(payload.new.updated_at)) {
             return;
           }
           rememberDbUpdatedIso(payload.new.updated_at);
+          lastMonitorSyncAt = Date.now();
           if (inFlightMutations > 0) {
             applyIncomingMonitorPatch({
               monitor_data: payload.new.monitor_data,
+              round_control: payload.new.round_control,
               updated_at: payload.new.updated_at,
             });
             return;
           }
-          applyHydratedSnapshot(rowToSnapshot(payload.new, latestRawSnapshot));
+          if (changed) {
+            applyHydratedSnapshot(candidate);
+          }
         },
       )
       .on('broadcast', { event: 'state:sync' }, ({ payload }) => {
@@ -900,11 +1032,21 @@ export function createSyncClient(options) {
         rc?.buzzUnlocked?.round4 ||
         rc?.buzzUnlocked?.chp,
       );
-      const staleMs = !supabaseJoined ? 1400 : anyRoundOpen ? 1800 : 4500;
-      if (now - lastRealtimeMsgAt >= staleMs && now - lastPollAt >= staleMs) {
+      const inAnswerReview =
+        (latestRawSnapshot.view === 'vuot-chuong-ngai-vat' &&
+          latestRawSnapshot.vcnvState?.subView === 'dap-an') ||
+        (latestRawSnapshot.view === 'tang-toc' &&
+          latestRawSnapshot.tangTocState?.subView === 'dap-an') ||
+        (latestRawSnapshot.view === 've-dich' &&
+          latestRawSnapshot.veDichState?.subView === 'dap-an');
+      const staleMs = !supabaseJoined ? 1200 : anyRoundOpen || inAnswerReview ? 1200 : 3500;
+      if (
+        (now - lastMonitorSyncAt >= staleMs || now - lastRealtimeMsgAt >= staleMs) &&
+        now - lastPollAt >= staleMs
+      ) {
         void reconcileSupabaseRow(!supabaseJoined);
       }
-    }, 1000);
+    }, 800);
 
     if (typeof document !== 'undefined') {
       visibilityHandler = () => {
@@ -1309,8 +1451,8 @@ export function createSyncClient(options) {
       const targetIndex = boundIdx !== null ? boundIdx : playerIndex;
       if (supabaseClient) {
         const sb = supabaseClient;
-        mutationChain = mutationChain.then(async () => {
-          if (destroyed) return;
+        const task = mutationChain.then(async () => {
+          if (destroyed) return { ok: false, error: 'Đã ngắt kết nối.' };
           const startedAt = Date.now();
           const openedAt = latestRawSnapshot.roundControl?.answerOpenedAt?.[round];
           const clientTimeMs =
@@ -1338,21 +1480,41 @@ export function createSyncClient(options) {
               } else if (rpcData.ok === false) {
                 const errCode = String(rpcData.error || '');
                 if (
-                  roomChannelKey === 'default' &&
-                  (errCode === 'not-found' || errCode === 'auth-required' || errCode === 'invalid-auth')
+                  roomChannelKey !== 'default' &&
+                  (errCode === 'auth-required' || errCode === 'invalid-auth')
                 ) {
-                  shouldFallbackDirect = true;
+                  const { data: authCheck, error: authErr } = await sb.rpc('verify_player_auth', {
+                    p_room_id: roomChannelKey,
+                    p_player_index: targetIndex,
+                    p_pin: activeAuth ?? '',
+                  });
+                  if (
+                    !authErr &&
+                    authCheck &&
+                    authCheck.ok === false &&
+                    (authCheck.error === 'auth-required' || authCheck.error === 'invalid-auth')
+                  ) {
+                    emitState({ roomError: authCheck.error, connected: false });
+                    return { ok: false, error: 'Xác thực thí sinh không hợp lệ.' };
+                  }
                 }
+                shouldFallbackDirect = true;
+              } else {
+                shouldFallbackDirect = true;
               }
+            } else {
+              shouldFallbackDirect = true;
             }
 
             const { data: freshRow, error: fetchError } = await sb
               .from('olympia_rooms')
-              .select('current_view,show_data,monitor_data,round_control,vcnv_state,ve_dich_state,chp_state,updated_at')
+              .select(
+                'current_view,show_data,monitor_data,round_control,khoi_dong_state,vcnv_state,tang_toc_state,ve_dich_state,chp_state,updated_at',
+              )
               .eq('room_id', roomChannelKey)
               .maybeSingle();
 
-            if (destroyed) return;
+            if (destroyed) return { ok: false, error: 'Đã ngắt kết nối.' };
 
             const baseSnap =
               !fetchError && freshRow
@@ -1363,8 +1525,9 @@ export function createSyncClient(options) {
               const stored = baseSnap.monitorData?.answers?.[round]?.find(
                 (a) => a.playerIndex === targetIndex,
               );
-              if (stored && stored.answer === upperStr) {
+              if (stored && stored.answer.trim() === upperStr.trim()) {
                 rememberDbUpdatedIso(freshRow.updated_at);
+                lastMonitorSyncAt = Date.now();
                 applyHydratedSnapshot(baseSnap);
                 const syncPayload = {
                   kind: 'answer',
@@ -1376,46 +1539,27 @@ export function createSyncClient(options) {
                 };
                 sendSupabaseBroadcast('monitor:sync', syncPayload);
                 channel?.postMessage({ type: 'monitor:sync', ...syncPayload });
-                return;
+                return { ok: true };
               }
               shouldFallbackDirect = true;
-            } else if (!rpcError && !rpcOk && !shouldFallbackDirect && (rpcData == null || rpcData?.ok !== false)) {
-              const stored = baseSnap.monitorData?.answers?.[round]?.find(
-                (a) => a.playerIndex === targetIndex && a.answer === upperStr,
-              );
-              if (stored && !fetchError && freshRow) {
-                rememberDbUpdatedIso(freshRow.updated_at);
-                applyHydratedSnapshot(baseSnap);
-                const syncPayload = {
-                  kind: 'answer',
-                  round,
-                  entry: stored,
-                  monitor_data: baseSnap.monitorData,
-                  round_control: baseSnap.roundControl,
-                  updated_at: freshRow.updated_at || new Date().toISOString(),
-                };
-                sendSupabaseBroadcast('monitor:sync', syncPayload);
-                channel?.postMessage({ type: 'monitor:sync', ...syncPayload });
-                return;
-              }
-              shouldFallbackDirect = true;
-            } else if (!shouldFallbackDirect) {
-              if (!fetchError && freshRow) {
-                rememberDbUpdatedIso(freshRow.updated_at);
-                applyHydratedSnapshot(baseSnap);
-              }
-              return;
             }
 
             if (shouldFallbackDirect) {
               const res = applyPlayerAnswer(baseSnap, round, targetIndex, upperStr, clientTimeMs, Date.now());
               if (!res.changed) {
                 if (!fetchError && freshRow) applyHydratedSnapshot(baseSnap);
-                return;
+                return { ok: false, error: 'Chưa mở khóa đáp án hoặc không hợp lệ.' };
               }
-              const updatedIso = new Date(res.next.updatedAt).toISOString();
+              const prevDbMs = freshRow?.updated_at ? Date.parse(freshRow.updated_at) : 0;
+              const monotonicMs = Math.max(
+                Date.now(),
+                Number.isFinite(prevDbMs) ? prevDbMs + 1 : 0,
+                (baseSnap.updatedAt || 0) + 1,
+              );
+              const updatedIso = new Date(monotonicMs).toISOString();
+              const nextSnapshot = { ...res.next, updatedAt: monotonicMs };
               const patch = {
-                monitor_data: res.next.monitorData,
+                monitor_data: nextSnapshot.monitorData,
                 updated_at: updatedIso,
               };
               const { error: updErr } = await sb
@@ -1424,33 +1568,39 @@ export function createSyncClient(options) {
                 .eq('room_id', roomChannelKey);
               if (!updErr) {
                 rememberDbUpdatedIso(updatedIso);
-                applyHydratedSnapshot(res.next);
-                const entry = res.next.monitorData.answers[round]?.find(
+                lastMonitorSyncAt = Date.now();
+                applyHydratedSnapshot(nextSnapshot);
+                const entry = nextSnapshot.monitorData.answers[round]?.find(
                   (a) => a.playerIndex === targetIndex,
                 );
                 const syncPayload = {
                   kind: 'answer',
                   round,
                   entry,
-                  monitor_data: res.next.monitorData,
-                  round_control: res.next.roundControl,
+                  monitor_data: nextSnapshot.monitorData,
+                  round_control: nextSnapshot.roundControl,
                   updated_at: updatedIso,
                 };
                 sendSupabaseBroadcast('monitor:sync', syncPayload);
                 channel?.postMessage({ type: 'monitor:sync', ...syncPayload });
-              } else {
-                console.error('Supabase answer update failed:', updErr.message);
+                return { ok: true };
               }
+              console.error('Supabase answer update failed:', updErr.message);
+              return { ok: false, error: 'Không thể lưu đáp án lên Supabase.' };
             }
+            return { ok: false, error: 'Không thể gửi đáp án.' };
           } finally {
             inFlightMutations = Math.max(0, inFlightMutations - 1);
           }
         });
-        return;
+        mutationChain = task.catch((err) => {
+          console.error('submitAnswer error:', err);
+        });
+        return task.catch(() => ({ ok: false, error: 'Lỗi kết nối khi gửi đáp án.' }));
       }
       if (staticBroadcastMode) {
-        mutationChain = mutationChain.then(() => {
-          if (destroyed) return;
+        const task = mutationChain.then(() => {
+          if (destroyed) return { ok: false, error: 'Đã ngắt kết nối.' };
           const res = applyPlayerAnswer(
             latestRawSnapshot,
             round,
@@ -1459,21 +1609,36 @@ export function createSyncClient(options) {
             undefined,
             Date.now(),
           );
-          if (!res.changed) return;
+          if (!res.changed) return { ok: false, error: 'Chưa mở khóa đáp án.' };
           applyHydratedSnapshot(res.next);
-          channel?.postMessage({ type: 'monitor:sync', snapshot: res.next });
+          const entry = res.next.monitorData.answers[round]?.find(
+            (a) => a.playerIndex === targetIndex,
+          );
+          channel?.postMessage({
+            type: 'monitor:sync',
+            kind: 'answer',
+            round,
+            entry,
+            round_control: res.next.roundControl,
+            updated_at: new Date(res.next.updatedAt).toISOString(),
+          });
+          return { ok: true };
         });
-        return;
+        mutationChain = task.catch((err) => {
+          console.error('static submitAnswer error:', err);
+        });
+        return task.catch(() => ({ ok: false, error: 'Lỗi gửi đáp án.' }));
       }
-      sendWs({ type: 'monitor:answer', round, playerIndex, answer: upperStr });
+      const sent = sendWs({ type: 'monitor:answer', round, playerIndex, answer: upperStr });
+      return Promise.resolve(sent ? { ok: true } : { ok: false, error: 'Mất kết nối máy chủ.' });
     },
     pressBuzz(round, playerIndex) {
       const boundIdx = getPlayerIndexFromScreen(screen);
       const targetIndex = boundIdx !== null ? boundIdx : playerIndex;
       if (supabaseClient) {
         const sb = supabaseClient;
-        mutationChain = mutationChain.then(async () => {
-          if (destroyed) return;
+        const task = mutationChain.then(async () => {
+          if (destroyed) return { ok: false, error: 'Đã ngắt kết nối.' };
           const startedAt = Date.now();
           const openedAt = latestRawSnapshot.roundControl?.buzzOpenedAt?.[round];
           const clientTimeMs =
@@ -1500,12 +1665,30 @@ export function createSyncClient(options) {
               } else if (rpcData.ok === false) {
                 const errCode = String(rpcData.error || '');
                 if (
-                  roomChannelKey === 'default' &&
-                  (errCode === 'not-found' || errCode === 'auth-required' || errCode === 'invalid-auth')
+                  roomChannelKey !== 'default' &&
+                  (errCode === 'auth-required' || errCode === 'invalid-auth')
                 ) {
-                  shouldFallbackDirect = true;
+                  const { data: authCheck, error: authErr } = await sb.rpc('verify_player_auth', {
+                    p_room_id: roomChannelKey,
+                    p_player_index: targetIndex,
+                    p_pin: activeAuth ?? '',
+                  });
+                  if (
+                    !authErr &&
+                    authCheck &&
+                    authCheck.ok === false &&
+                    (authCheck.error === 'auth-required' || authCheck.error === 'invalid-auth')
+                  ) {
+                    emitState({ roomError: authCheck.error, connected: false });
+                    return { ok: false, error: 'Xác thực thí sinh không hợp lệ.' };
+                  }
                 }
+                shouldFallbackDirect = true;
+              } else {
+                shouldFallbackDirect = true;
               }
+            } else {
+              shouldFallbackDirect = true;
             }
 
             if (rpcOk && Array.isArray(rpcData?.audioCommands)) {
@@ -1516,11 +1699,13 @@ export function createSyncClient(options) {
 
             const { data: freshRow, error: fetchError } = await sb
               .from('olympia_rooms')
-              .select('current_view,show_data,monitor_data,round_control,vcnv_state,ve_dich_state,chp_state,updated_at')
+              .select(
+                'current_view,show_data,monitor_data,round_control,khoi_dong_state,vcnv_state,tang_toc_state,ve_dich_state,chp_state,updated_at',
+              )
               .eq('room_id', roomChannelKey)
               .maybeSingle();
 
-            if (destroyed) return;
+            if (destroyed) return { ok: false, error: 'Đã ngắt kết nối.' };
 
             const baseSnap =
               !fetchError && freshRow
@@ -1533,6 +1718,7 @@ export function createSyncClient(options) {
               );
               if (stored) {
                 rememberDbUpdatedIso(freshRow.updated_at);
+                lastMonitorSyncAt = Date.now();
                 applyHydratedSnapshot(baseSnap);
                 const syncPayload = {
                   kind: 'buzz',
@@ -1546,56 +1732,35 @@ export function createSyncClient(options) {
                 };
                 sendSupabaseBroadcast('monitor:sync', syncPayload);
                 channel?.postMessage({ type: 'monitor:sync', ...syncPayload });
-                return;
+                return { ok: true };
               }
               shouldFallbackDirect = true;
-            } else if (!rpcError && !rpcOk && !shouldFallbackDirect && (rpcData == null || rpcData?.ok !== false)) {
-              const stored = baseSnap.monitorData?.buzzes?.[round]?.find(
-                (b) => b.playerIndex === targetIndex,
-              );
-              if (stored && !fetchError && freshRow) {
-                rememberDbUpdatedIso(freshRow.updated_at);
-                applyHydratedSnapshot(baseSnap);
-                const syncPayload = {
-                  kind: 'buzz',
-                  round,
-                  entry: stored,
-                  monitor_data: baseSnap.monitorData,
-                  round_control: baseSnap.roundControl,
-                  ve_dich_state: baseSnap.veDichState,
-                  chp_state: baseSnap.chpState,
-                  updated_at: freshRow.updated_at || new Date().toISOString(),
-                };
-                sendSupabaseBroadcast('monitor:sync', syncPayload);
-                channel?.postMessage({ type: 'monitor:sync', ...syncPayload });
-                return;
-              }
-              shouldFallbackDirect = true;
-            } else if (!shouldFallbackDirect) {
-              if (!fetchError && freshRow) {
-                rememberDbUpdatedIso(freshRow.updated_at);
-                applyHydratedSnapshot(baseSnap);
-              }
-              return;
             }
 
             if (shouldFallbackDirect) {
               const res = applyPlayerBuzz(baseSnap, round, targetIndex, clientTimeMs, Date.now());
               if (!res.changed) {
                 if (!fetchError && freshRow) applyHydratedSnapshot(baseSnap);
-                return;
+                return { ok: false, error: 'Chuông đang khóa hoặc đã có thí sinh bấm.' };
               }
-              const updatedIso = new Date(res.next.updatedAt).toISOString();
+              const prevDbMs = freshRow?.updated_at ? Date.parse(freshRow.updated_at) : 0;
+              const monotonicMs = Math.max(
+                Date.now(),
+                Number.isFinite(prevDbMs) ? prevDbMs + 1 : 0,
+                (baseSnap.updatedAt || 0) + 1,
+              );
+              const updatedIso = new Date(monotonicMs).toISOString();
+              const nextSnapshot = { ...res.next, updatedAt: monotonicMs };
               const patch = {
-                monitor_data: res.next.monitorData,
-                round_control: res.next.roundControl,
+                monitor_data: nextSnapshot.monitorData,
+                round_control: nextSnapshot.roundControl,
                 updated_at: updatedIso,
               };
-              if (res.next.veDichState !== baseSnap.veDichState) {
-                patch.ve_dich_state = res.next.veDichState;
+              if (nextSnapshot.veDichState !== baseSnap.veDichState) {
+                patch.ve_dich_state = nextSnapshot.veDichState;
               }
-              if (res.next.chpState !== baseSnap.chpState) {
-                patch.chp_state = res.next.chpState;
+              if (nextSnapshot.chpState !== baseSnap.chpState) {
+                patch.chp_state = nextSnapshot.chpState;
               }
               const { error: updErr } = await sb
                 .from('olympia_rooms')
@@ -1603,18 +1768,19 @@ export function createSyncClient(options) {
                 .eq('room_id', roomChannelKey);
               if (!updErr) {
                 rememberDbUpdatedIso(updatedIso);
-                applyHydratedSnapshot(res.next);
-                const entry = res.next.monitorData.buzzes[round]?.find(
+                lastMonitorSyncAt = Date.now();
+                applyHydratedSnapshot(nextSnapshot);
+                const entry = nextSnapshot.monitorData.buzzes[round]?.find(
                   (b) => b.playerIndex === targetIndex,
                 );
                 const syncPayload = {
                   kind: 'buzz',
                   round,
                   entry,
-                  monitor_data: res.next.monitorData,
-                  round_control: res.next.roundControl,
-                  ve_dich_state: res.next.veDichState,
-                  chp_state: res.next.chpState,
+                  monitor_data: nextSnapshot.monitorData,
+                  round_control: nextSnapshot.roundControl,
+                  ve_dich_state: nextSnapshot.veDichState,
+                  chp_state: nextSnapshot.chpState,
                   updated_at: updatedIso,
                 };
                 sendSupabaseBroadcast('monitor:sync', syncPayload);
@@ -1622,19 +1788,24 @@ export function createSyncClient(options) {
                 for (const cmd of res.audioCommands) {
                   broadcastSupabaseAudio(cmd);
                 }
-              } else {
-                console.error('Supabase buzz update failed:', updErr.message);
+                return { ok: true };
               }
+              console.error('Supabase buzz update failed:', updErr.message);
+              return { ok: false, error: 'Không thể lưu chuông lên Supabase.' };
             }
+            return { ok: false, error: 'Không thể bấm chuông.' };
           } finally {
             inFlightMutations = Math.max(0, inFlightMutations - 1);
           }
         });
-        return;
+        mutationChain = task.catch((err) => {
+          console.error('pressBuzz error:', err);
+        });
+        return task.catch(() => ({ ok: false, error: 'Lỗi kết nối khi bấm chuông.' }));
       }
       if (staticBroadcastMode) {
-        mutationChain = mutationChain.then(() => {
-          if (destroyed) return;
+        const task = mutationChain.then(() => {
+          if (destroyed) return { ok: false, error: 'Đã ngắt kết nối.' };
           const res = applyPlayerBuzz(
             latestRawSnapshot,
             round,
@@ -1642,16 +1813,33 @@ export function createSyncClient(options) {
             undefined,
             Date.now(),
           );
-          if (!res.changed) return;
+          if (!res.changed) return { ok: false, error: 'Chuông đang khóa.' };
           applyHydratedSnapshot(res.next);
-          channel?.postMessage({ type: 'monitor:sync', snapshot: res.next });
+          const entry = res.next.monitorData.buzzes[round]?.find(
+            (b) => b.playerIndex === targetIndex,
+          );
+          channel?.postMessage({
+            type: 'monitor:sync',
+            kind: 'buzz',
+            round,
+            entry,
+            round_control: res.next.roundControl,
+            ve_dich_state: res.next.veDichState,
+            chp_state: res.next.chpState,
+            updated_at: new Date(res.next.updatedAt).toISOString(),
+          });
           for (const cmd of res.audioCommands) {
             broadcastSupabaseAudio(cmd);
           }
+          return { ok: true };
         });
-        return;
+        mutationChain = task.catch((err) => {
+          console.error('static pressBuzz error:', err);
+        });
+        return task.catch(() => ({ ok: false, error: 'Lỗi bấm chuông.' }));
       }
-      sendWs({ type: 'monitor:buzz', round, playerIndex });
+      const sent = sendWs({ type: 'monitor:buzz', round, playerIndex });
+      return Promise.resolve(sent ? { ok: true } : { ok: false, error: 'Mất kết nối máy chủ.' });
     },
     clearMonitor(target, round) {
       if (useEngineMode()) {
@@ -2173,6 +2361,11 @@ export function createSyncClient(options) {
       clearTimers();
       clearSupabaseExpiryTimer();
       clearSupabasePollTimer();
+      if (fastReconcileTimer !== null) {
+        window.clearTimeout(fastReconcileTimer);
+        fastReconcileTimer = null;
+      }
+      reconcileFn = null;
       if (supabaseClient && supabaseChannel) {
         void supabaseClient.removeChannel(supabaseChannel);
         supabaseChannel = null;

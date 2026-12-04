@@ -1,7 +1,15 @@
 import './page-guard.js';
 import { createSyncClient, getUrlRoomParams } from './realtime-client.js';
 import { renderRoomErrorScreen } from './room-error-overlay.js';
+import { SUPABASE_ANON_KEY, SUPABASE_URL } from './supabase-config.js';
 import { MONITOR_VIEWS, escapeHtml } from './views.js';
+
+if (typeof window !== 'undefined' && SUPABASE_URL && SUPABASE_ANON_KEY) {
+  window.__OLYMPIA_SUPABASE__ = window.__OLYMPIA_SUPABASE__ || {
+    url: SUPABASE_URL,
+    anonKey: SUPABASE_ANON_KEY,
+  };
+}
 
 const MONITOR_BUTTON_THEMES = {
   'bell-round-1': { bg: '#991B1B', text: '#FFFFFF', activeBorder: '#FCA5A5' },

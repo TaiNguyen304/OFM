@@ -7,6 +7,7 @@ import {
   createSyncClient,
   getUrlRoomParams,
 } from './realtime-client.js';
+import { SUPABASE_ANON_KEY, SUPABASE_URL } from './supabase-config.js';
 import {
   CHP_AUDIO,
   CHP_TIMER_MS,
@@ -47,6 +48,13 @@ import {
   getViewLabel,
   getViewRounds,
 } from './views.js';
+
+if (typeof window !== 'undefined' && SUPABASE_URL && SUPABASE_ANON_KEY) {
+  window.__OLYMPIA_SUPABASE__ = window.__OLYMPIA_SUPABASE__ || {
+    url: SUPABASE_URL,
+    anonKey: SUPABASE_ANON_KEY,
+  };
+}
 
 const root = document.getElementById('app');
 
