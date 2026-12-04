@@ -5,68 +5,604 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { createServer as createViteServer } from 'vite';
-import {
-  HTML_ENTRY_MAP,
-  renderDevHtmlTemplate,
-} from './scripts/html-entries.mjs';
-import {
-  CHP_AUDIO,
-  CHP_TIMER_MS,
-  DEFAULT_VIEW,
-  KHOI_DONG_AUDIO,
-  KHOI_DONG_MAX_QUESTIONS,
-  KHOI_DONG_TIMER_MS,
-  MEDIA_DIRECTORIES,
-  ROOT_MEDIA_FILES,
-  VCNV_AUDIO,
-  VCNV_ROW_COUNT,
-  VCNV_TIMER_MS,
-  VD_AUDIO,
-  VE_DICH_BOARD_CELL_COUNT,
-  createEmptyChpState,
-  createEmptyKhoiDongState,
-  createEmptyMonitorData,
-  createEmptyRoundControl,
-  createEmptyShowData,
-  createEmptyTangTocState,
-  createEmptyVcnvState,
-  createEmptyVeDichState,
-  generateRandomVcnvPieces,
-  getKhoiDongQuestions,
-  getPlayerIndexFromScreen,
-  getViewRounds,
-  isAllowedMediaPath,
-  isValidPlayerAuth,
-  isValidRoomId,
-  isValidViewId,
-  shouldScreenPlayAudio,
-} from './src/shared/views.ts';
-import type {
-  AnswerRoundKey,
-  AudioCommandPayload,
-  BuzzRoundKey,
-  ChpState,
-  KhoiDongState,
-  KhoiDongTurnType,
-  MonitorData,
-  QuestionBank,
-  RoundControlState,
-  ScreenId,
-  ShowData,
-  TangTocDurationSec,
-  TangTocState,
-  TangTocSubView,
-  VcnvState,
-  VcnvSubView,
-  VeDichBoardMusic,
-  VeDichClockDurationSec,
-  VeDichMode,
-  VeDichQuestionMusic,
-  VeDichState,
-  VeDichSubView,
-  ViewId,
-} from './src/shared/views.ts';
+const HTML_ENTRY_FILES = new Set<string>([
+  'index.html',
+  'Controller.html',
+  'Host.html',
+  'Monitor.html',
+  'Viewer.html',
+  'Player1.html',
+  'Player2.html',
+  'Player3.html',
+  'Player4.html',
+  'Player5.html',
+]);
+
+const VIEWS = [
+  { id: 'trong', label: 'Trống' },
+  { id: 'danh-sach-nguoi-choi', label: 'Danh sách người chơi' },
+  { id: 'khoi-dong', label: 'Khởi động' },
+  { id: 'vuot-chuong-ngai-vat', label: 'Vượt chướng ngại vật' },
+  { id: 'tang-toc', label: 'Tăng tốc' },
+  { id: 've-dich', label: 'Về đích' },
+  { id: 'cau-hoi-phu', label: 'Câu hỏi phụ' },
+  { id: 'bang-diem', label: 'Bảng điểm' },
+] as const;
+
+type ViewId = (typeof VIEWS)[number]['id'];
+const DEFAULT_VIEW: ViewId = 'trong';
+const VIEW_ID_SET = new Set<string>(VIEWS.map((v) => v.id));
+
+function isValidViewId(value: unknown): value is ViewId {
+  return typeof value === 'string' && VIEW_ID_SET.has(value);
+}
+
+const DISPLAY_SCREENS = [
+  'Host',
+  'Monitor',
+  'Player1',
+  'Player2',
+  'Player3',
+  'Player4',
+  'Player5',
+  'Viewer',
+] as const;
+
+type ScreenId = 'Controller' | 'Portal' | (typeof DISPLAY_SCREENS)[number];
+
+function isValidRoomId(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{6}$/.test(value.trim());
+}
+
+function isValidPlayerAuth(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{4}$/.test(value.trim());
+}
+
+function getPlayerIndexFromScreen(screen: string): number | null {
+  const match = /^Player([1-5])$/.exec(screen);
+  if (!match) return null;
+  return Number(match[1]) - 1;
+}
+
+function shouldScreenPlayAudio(screen: ScreenId): boolean {
+  return screen !== 'Controller' && screen !== 'Monitor';
+}
+
+const MEDIA_DIRECTORIES = ['Mở đầu', 'KĐ', 'VCNV', 'TT', 'VĐ', 'CHP', 'TKĐ'] as const;
+const ROOT_MEDIA_FILES = ['Blank.ogg'] as const;
+
+const KHOI_DONG_AUDIO = {
+  kd: '/KĐ/KĐ.ogg',
+  start: '/KĐ/Start.ogg',
+  openQues: '/KĐ/OpenQues.mpeg',
+  timer60s: '/KĐ/60s.mpeg',
+  correct: '/KĐ/Đúng.mpeg',
+  wrong: '/KĐ/Sai.mpeg',
+  buzzer: '/KĐ/Buzzer.mpeg',
+  blank: '/Blank.ogg',
+} as const;
+
+const VCNV_AUDIO = {
+  intro: '/VCNV/VCNV.mpeg',
+  intro2: '/VCNV/VCNV.ogg',
+  sub1: '/VCNV/Sub1.ogg',
+  sub2: '/VCNV/Sub2.ogg',
+  key: '/VCNV/Key.ogg',
+  dungCnv: '/VCNV/Đúng CNV.ogg',
+  final15s: '/VCNV/Final15s.ogg',
+  board: '/VCNV/Board.ogg',
+  choose: '/VCNV/Choose.mpeg',
+  openAll: '/VCNV/OpenAll.mpeg',
+  openQues: '/VCNV/OpenQues.mpeg',
+  s15: '/VCNV/15s.mpeg',
+  openAns: '/VCNV/OpenAns.ogg',
+  correct: '/VCNV/Đúng.mpeg',
+  wrong: '/VCNV/Sai.mpeg',
+  openPiece: '/VCNV/OpenPiece.mpeg',
+  buzzer: '/VCNV/Buzzer.mpeg',
+  blank: '/Blank.ogg',
+} as const;
+
+const VD_AUDIO = {
+  intro: '/VĐ/Open.ogg',
+  intro2: '/VĐ/Open2.ogg',
+  showBoard: '/VĐ/ShowBoard.ogg',
+  showBoard2: '/VĐ/ShowBoard2.ogg',
+  openQues: '/VĐ/OpenQues.mpeg',
+  openQues2: '/VĐ/OpenQues.ogg',
+  choose: '/VĐ/Choose.ogg',
+  start: '/VĐ/Start.mpeg',
+  star: '/VĐ/Star.mpeg',
+  correct: '/VĐ/Đúng.mpeg',
+  wrong: '/VĐ/Sai.ogg',
+  buzzer: '/VĐ/Buzzer.mpeg',
+  showAns: '/VĐ/ShowAns.ogg',
+  complete: '/VĐ/Complete.mpeg',
+  s5: '/VĐ/5s.mpeg',
+  s10: '/VĐ/10s.mpeg',
+  s10_1: '/VĐ/10s_1.ogg',
+  s15: '/VĐ/15s.ogg',
+  s15_1: '/VĐ/15s_1.mpeg',
+  s20: '/VĐ/20s.mpeg',
+  s30: '/VĐ/30s.ogg',
+} as const;
+
+const CHP_AUDIO = {
+  openQues: '/CHP/OpenQues.mpeg',
+  s15: '/CHP/15s.mpeg',
+  buzzer: '/CHP/Buzzer.mpeg',
+} as const;
+
+type AudioChannel = 'bgm' | 'sfx';
+
+type AudioCommandPayload =
+  | {
+      action: 'play';
+      src: string;
+      channel: AudioChannel;
+      playbackId: string;
+      startSec?: number;
+      endSec?: number;
+      loop?: boolean;
+    }
+  | { action: 'pause-bgm'; playbackId: string }
+  | { action: 'resume-bgm'; playbackId: string; fallbackSrc?: string; fallbackStartSec?: number }
+  | { action: 'stop-all'; playbackId: string };
+
+function isAllowedMediaPath(rawSrc: unknown): rawSrc is string {
+  if (typeof rawSrc !== 'string' || !rawSrc.startsWith('/')) return false;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawSrc);
+  } catch {
+    return false;
+  }
+  const normalized = decoded.replace(/\\/g, '/');
+  if (normalized.includes('..') || normalized.includes('\0')) return false;
+  const parts = normalized.split('/').filter(Boolean);
+  if (parts.length === 1) {
+    return (ROOT_MEDIA_FILES as readonly string[]).includes(parts[0]);
+  }
+  if (parts.length < 2) return false;
+  return (MEDIA_DIRECTORIES as readonly string[]).includes(parts[0]);
+}
+
+interface BasicQuestion {
+  question: string;
+  answer: string;
+}
+
+interface KhoiDongBank {
+  player1: BasicQuestion[];
+  player2: BasicQuestion[];
+  player3: BasicQuestion[];
+  player4: BasicQuestion[];
+  player5?: BasicQuestion[];
+  common: BasicQuestion[];
+}
+
+interface VuotChuongNgaiVatItem {
+  questionNumber: string;
+  charCount: number;
+  question: string;
+  answer: string;
+  imageLink: string;
+}
+
+interface TangTocItem {
+  questionNumber: string;
+  question: string;
+  answer: string;
+  mediaLink: string;
+}
+
+interface VeDichItem {
+  questionNumber: string;
+  category: string;
+  points: string;
+  question: string;
+  answer: string;
+  mediaLink: string;
+}
+
+interface QuestionBank {
+  fileName: string;
+  importedAt: number;
+  khoiDong: KhoiDongBank;
+  vuotChuongNgaiVat: VuotChuongNgaiVatItem[];
+  vcnvImageLink?: string;
+  tangToc: TangTocItem[];
+  veDich: VeDichItem[];
+  chp: BasicQuestion[];
+}
+
+interface BuzzEntry {
+  playerIndex: number;
+  playerName?: string;
+  timeMs: number;
+  timestamp: number;
+}
+
+interface AnswerEntry {
+  playerIndex: number;
+  playerName?: string;
+  answer: string;
+  timeMs: number;
+  timestamp: number;
+}
+
+type BuzzRoundKey = 'round1' | 'round2' | 'round4' | 'chp';
+type AnswerRoundKey = 'round2' | 'round3' | 'round4';
+
+interface RoundControlState {
+  answerUnlocked: Record<AnswerRoundKey, boolean>;
+  answerOpenedAt: Record<AnswerRoundKey, number | null>;
+  buzzUnlocked: Record<BuzzRoundKey, boolean>;
+  buzzOpenedAt: Record<BuzzRoundKey, number | null>;
+}
+
+function createEmptyRoundControl(): RoundControlState {
+  return {
+    answerUnlocked: { round2: false, round3: false, round4: false },
+    answerOpenedAt: { round2: null, round3: null, round4: null },
+    buzzUnlocked: { round1: false, round2: false, round4: false, chp: false },
+    buzzOpenedAt: { round1: null, round2: null, round4: null, chp: null },
+  };
+}
+
+function getViewRounds(view: ViewId): {
+  buzzRound: BuzzRoundKey | null;
+  answerRound: AnswerRoundKey | null;
+} {
+  switch (view) {
+    case 'khoi-dong':
+      return { buzzRound: 'round1', answerRound: null };
+    case 'vuot-chuong-ngai-vat':
+      return { buzzRound: 'round2', answerRound: 'round2' };
+    case 'tang-toc':
+      return { buzzRound: null, answerRound: 'round3' };
+    case 've-dich':
+      return { buzzRound: 'round4', answerRound: 'round4' };
+    case 'cau-hoi-phu':
+      return { buzzRound: 'chp', answerRound: null };
+    default:
+      return { buzzRound: null, answerRound: null };
+  }
+}
+
+interface MonitorData {
+  buzzes: Record<BuzzRoundKey, BuzzEntry[]>;
+  answers: Record<AnswerRoundKey, AnswerEntry[]>;
+}
+
+function createEmptyMonitorData(): MonitorData {
+  return {
+    buzzes: { round1: [], round2: [], round4: [], chp: [] },
+    answers: { round2: [], round3: [], round4: [] },
+  };
+}
+
+interface ShowData {
+  matchName: string;
+  players: [string, string, string, string, string];
+  hasPlayer5: boolean;
+  revealedPlayers: [boolean, boolean, boolean, boolean, boolean];
+  scores: [number, number, number, number, number];
+  questionBank: QuestionBank | null;
+}
+
+function createEmptyShowData(): ShowData {
+  return {
+    matchName: '',
+    players: ['', '', '', '', ''],
+    hasPlayer5: false,
+    revealedPlayers: [false, false, false, false, false],
+    scores: [0, 0, 0, 0, 0],
+    questionBank: null,
+  };
+}
+
+type KhoiDongTurnType = 'individual' | 'common';
+const KHOI_DONG_MAX_QUESTIONS = 15;
+const KHOI_DONG_TIMER_MS = 60000;
+
+interface KhoiDongState {
+  turnType: KhoiDongTurnType;
+  activePlayerIndex: number;
+  questionIndex: number;
+  finished: boolean;
+  graphicsVisible: boolean;
+  questionVisible: boolean;
+  animationNonce: number;
+  timerRunning: boolean;
+  timerRemainingMs: number;
+  timerEndsAt: number | null;
+}
+
+function createEmptyKhoiDongState(): KhoiDongState {
+  return {
+    turnType: 'individual',
+    activePlayerIndex: 0,
+    questionIndex: 0,
+    finished: false,
+    graphicsVisible: true,
+    questionVisible: true,
+    animationNonce: 0,
+    timerRunning: false,
+    timerRemainingMs: KHOI_DONG_TIMER_MS,
+    timerEndsAt: null,
+  };
+}
+
+function getKhoiDongQuestions(
+  questionBank: QuestionBank | null,
+  state: Pick<KhoiDongState, 'turnType' | 'activePlayerIndex'>,
+): BasicQuestion[] {
+  if (!questionBank?.khoiDong) return [];
+  const kd = questionBank.khoiDong;
+  if (state.turnType === 'common') {
+    return (kd.common ?? []).slice(0, KHOI_DONG_MAX_QUESTIONS);
+  }
+  const idx = state.activePlayerIndex;
+  const list =
+    idx === 0
+      ? kd.player1
+      : idx === 1
+        ? kd.player2
+        : idx === 2
+          ? kd.player3
+          : idx === 3
+            ? kd.player4
+            : (kd.player5 ?? []);
+  return (list ?? []).slice(0, KHOI_DONG_MAX_QUESTIONS);
+}
+
+type VcnvSubView = 'hang-ngang' | 'cau-hoi' | 'dap-an' | 'hinh-anh';
+type VcnvRowStatus = 'unselected' | 'selected' | 'correct' | 'wrong';
+
+interface VcnvPieceShape {
+  pieceNumber: number;
+  path: string;
+  cx: number;
+  cy: number;
+}
+
+const VCNV_ROW_COUNT = 8;
+const VCNV_TIMER_MS = 15000;
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function jigsawSegment(ax: number, ay: number, bx: number, by: number, dir: 1 | -1): string {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6) return `L ${round2(bx)},${round2(by)}`;
+  const nx = (-dy / len) * dir;
+  const ny = (dx / len) * dir;
+  const pt = (t: number, dNorm: number): string => {
+    const d = dNorm * len;
+    return `${round2(ax + dx * t + nx * d)},${round2(ay + dy * t + ny * d)}`;
+  };
+  return [
+    `C ${pt(0.2, 0)} ${pt(0.41, 0.01)} ${pt(0.39, 0.06)}`,
+    `C ${pt(0.37, 0.11)} ${pt(0.3, 0.24)} ${pt(0.5, 0.24)}`,
+    `C ${pt(0.7, 0.24)} ${pt(0.63, 0.11)} ${pt(0.61, 0.06)}`,
+    `C ${pt(0.59, 0.01)} ${pt(0.8, 0)} ${pt(1, 0)}`,
+  ].join(' ');
+}
+
+function generateRandomVcnvPieces(): VcnvPieceShape[] {
+  const colX = [0, 40, 80, 120, 160];
+  const rowY = [0, 45, 90];
+  const hDirs: Array<1 | -1> = [-1, 1, -1, 1];
+  const vDirs: Array<Array<1 | -1>> = [[-1, 1, -1], [-1, 1, -1]];
+  const numbers = [1, 2, 3, 4, 5, 6, 7, 8];
+  for (let i = numbers.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [numbers[i], numbers[j]] = [numbers[j], numbers[i]];
+  }
+  const shapes: VcnvPieceShape[] = [];
+  for (let r = 0; r < 2; r += 1) {
+    for (let c = 0; c < 4; c += 1) {
+      const x0 = colX[c];
+      const x1 = colX[c + 1];
+      const y0 = rowY[r];
+      const y1 = rowY[r + 1];
+      const topCmd = r === 0 ? `L ${x1},${y0}` : jigsawSegment(x0, y0, x1, y0, hDirs[c]);
+      const rightCmd = c === 3 ? `L ${x1},${y1}` : jigsawSegment(x1, y0, x1, y1, vDirs[r][c]);
+      const bottomCmd = r === 1 ? `L ${x0},${y1}` : jigsawSegment(x1, y1, x0, y1, (-hDirs[c]) as 1 | -1);
+      const leftCmd = c === 0 ? `L ${x0},${y0}` : jigsawSegment(x0, y1, x0, y0, (-vDirs[r][c - 1]) as 1 | -1);
+      shapes.push({
+        pieceNumber: numbers[r * 4 + c],
+        path: `M ${x0},${y0} ${topCmd} ${rightCmd} ${bottomCmd} ${leftCmd} Z`,
+        cx: round2(((x0 + x1) / 2 / 160) * 100),
+        cy: round2(((y0 + y1) / 2 / 90) * 100),
+      });
+    }
+  }
+  return shapes;
+}
+
+interface VcnvState {
+  subView: VcnvSubView;
+  rowsVisible: boolean;
+  selectedRowIndex: number | null;
+  rowStatuses: [
+    VcnvRowStatus,
+    VcnvRowStatus,
+    VcnvRowStatus,
+    VcnvRowStatus,
+    VcnvRowStatus,
+    VcnvRowStatus,
+    VcnvRowStatus,
+    VcnvRowStatus,
+  ];
+  questionGraphicVisible: boolean;
+  questionVisible: boolean;
+  timerRunning: boolean;
+  timerRemainingMs: number;
+  timerEndsAt: number | null;
+  lockedAnswerPlayers: [boolean, boolean, boolean, boolean, boolean];
+  lockBuzzPlayer5: boolean;
+  questionAnimationNonce: number;
+  answersAnimationNonce: number;
+  revealedPieces: [boolean, boolean, boolean, boolean, boolean, boolean, boolean, boolean];
+  pieces: VcnvPieceShape[];
+}
+
+function createEmptyVcnvState(): VcnvState {
+  return {
+    subView: 'hang-ngang',
+    rowsVisible: false,
+    selectedRowIndex: null,
+    rowStatuses: ['unselected', 'unselected', 'unselected', 'unselected', 'unselected', 'unselected', 'unselected', 'unselected'],
+    questionGraphicVisible: true,
+    questionVisible: false,
+    timerRunning: false,
+    timerRemainingMs: VCNV_TIMER_MS,
+    timerEndsAt: null,
+    lockedAnswerPlayers: [false, false, false, false, false],
+    lockBuzzPlayer5: false,
+    questionAnimationNonce: 0,
+    answersAnimationNonce: 0,
+    revealedPieces: [false, false, false, false, false, false, false, false],
+    pieces: generateRandomVcnvPieces(),
+  };
+}
+
+type TangTocSubView = 'cau-hoi' | 'dap-an';
+type TangTocDurationSec = 20 | 30 | 40;
+
+interface TangTocState {
+  subView: TangTocSubView;
+  questionIndex: number;
+  durationSec: TangTocDurationSec;
+  questionGraphicVisible: boolean;
+  questionVisible: boolean;
+  mediaVisible: boolean;
+  questionAnimationNonce: number;
+  answersAnimationNonce: number;
+  mediaPlayNonce: number;
+  timerRunning: boolean;
+  timerRemainingMs: number;
+  timerEndsAt: number | null;
+}
+
+function createEmptyTangTocState(): TangTocState {
+  return {
+    subView: 'cau-hoi',
+    questionIndex: 0,
+    durationSec: 30,
+    questionGraphicVisible: true,
+    questionVisible: true,
+    mediaVisible: false,
+    questionAnimationNonce: 0,
+    answersAnimationNonce: 0,
+    mediaPlayNonce: 0,
+    timerRunning: false,
+    timerRemainingMs: 30000,
+    timerEndsAt: null,
+  };
+}
+
+type VeDichSubView = 'bang' | 'cau-hoi' | 'media' | 'dap-an';
+type VeDichMode = 'tan-cong' | 'phong-thu';
+type VeDichBoardMusic = 'music1' | 'music2';
+type VeDichQuestionMusic = 'music1' | 'music2';
+type VeDichClockDurationSec = 10 | 15 | 20 | 30;
+const VE_DICH_BOARD_CELL_COUNT = 36;
+
+interface VeDichState {
+  subView: VeDichSubView;
+  mode: VeDichMode;
+  boardMusic: VeDichBoardMusic;
+  questionMusic: VeDichQuestionMusic;
+  selectedPlayerIndex: number;
+  questionIndex: number;
+  revealedBoardCells: boolean[];
+  boardGraphicVisible: boolean;
+  boardAnimationNonce: number;
+  questionGraphicVisible: boolean;
+  questionVisible: boolean;
+  questionAnimationNonce: number;
+  mediaVisible: boolean;
+  mediaPlaying: boolean;
+  mediaPlayNonce: number;
+  mediaPositionMs: number;
+  answersAnimationNonce: number;
+  lockedBuzzPlayers: [boolean, boolean, boolean, boolean, boolean];
+  clockDurationSec: VeDichClockDurationSec;
+  starSelected: boolean;
+  timerRunning: boolean;
+  timerRemainingMs: number;
+  timerEndsAt: number | null;
+  timerMode?: 'think' | 'answer' | 'buzz' | null;
+  mediaStartedAt?: number | null;
+}
+
+function createEmptyVeDichState(): VeDichState {
+  return {
+    subView: 'bang',
+    mode: 'tan-cong',
+    boardMusic: 'music1',
+    questionMusic: 'music1',
+    selectedPlayerIndex: 0,
+    questionIndex: -1,
+    revealedBoardCells: Array.from({ length: VE_DICH_BOARD_CELL_COUNT }, () => false),
+    boardGraphicVisible: true,
+    boardAnimationNonce: 0,
+    questionGraphicVisible: true,
+    questionVisible: true,
+    questionAnimationNonce: 0,
+    mediaVisible: false,
+    mediaPlaying: false,
+    mediaPlayNonce: 0,
+    mediaPositionMs: 0,
+    answersAnimationNonce: 0,
+    lockedBuzzPlayers: [false, false, false, false, false],
+    clockDurationSec: 15,
+    starSelected: false,
+    timerRunning: false,
+    timerRemainingMs: 15000,
+    timerEndsAt: null,
+    timerMode: null,
+    mediaStartedAt: null,
+  };
+}
+
+const CHP_TIMER_MS = 15000;
+
+interface ChpState {
+  questionIndex: number;
+  questionGraphicVisible: boolean;
+  questionVisible: boolean;
+  questionAnimationNonce: number;
+  visiblePlayers: [boolean, boolean, boolean, boolean, boolean];
+  lockedBuzzPlayers: [boolean, boolean, boolean, boolean, boolean];
+  attemptedBuzzPlayers: [boolean, boolean, boolean, boolean, boolean];
+  activeBuzzPlayerIndex: number | null;
+  timerRunning: boolean;
+  timerRemainingMs: number;
+  timerEndsAt: number | null;
+}
+
+function createEmptyChpState(): ChpState {
+  return {
+    questionIndex: 0,
+    questionGraphicVisible: false,
+    questionVisible: false,
+    questionAnimationNonce: 0,
+    visiblePlayers: [true, true, true, true, true],
+    lockedBuzzPlayers: [false, false, false, false, false],
+    attemptedBuzzPlayers: [false, false, false, false, false],
+    activeBuzzPlayerIndex: null,
+    timerRunning: false,
+    timerRemainingMs: CHP_TIMER_MS,
+    timerEndsAt: null,
+  };
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -3478,40 +4014,31 @@ wss.on('connection', (ws) => {
 });
 
 async function startServer(): Promise<void> {
-  if (!IS_PRODUCTION) {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'mpa',
-    });
+  const staticRoot = IS_PRODUCTION ? path.resolve(__dirname, 'dist') : __dirname;
 
-    app.use(async (req, res, next) => {
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        next();
-        return;
-      }
-      const cleanPath = req.path.replace(/^\/+/, '');
-      const targetHtml = cleanPath === '' ? 'index.html' : cleanPath;
-      if (!HTML_ENTRY_MAP.has(targetHtml)) {
-        next();
-        return;
-      }
-      try {
-        const rawTemplate = renderDevHtmlTemplate(targetHtml);
-        const transformed = await vite.transformIndexHtml(
-          req.originalUrl,
-          rawTemplate,
-        );
-        res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(transformed);
-      } catch (err) {
-        vite.ssrFixStacktrace(err as Error);
-        next(err);
-      }
+  app.get(['/', '/*.html'], (req, res, next) => {
+    const cleanPath = req.path.replace(/^\/+/, '');
+    const targetHtml = cleanPath === '' ? 'index.html' : cleanPath;
+    if (!HTML_ENTRY_FILES.has(targetHtml)) {
+      next();
+      return;
+    }
+    const candidateDist = path.resolve(staticRoot, targetHtml);
+    const candidateRoot = path.resolve(__dirname, targetHtml);
+    const fileToServe = fs.existsSync(candidateDist) ? candidateDist : candidateRoot;
+    if (!fs.existsSync(fileToServe)) {
+      res.status(404).end();
+      return;
+    }
+    res.set({
+      'Cache-Control': 'no-store',
+      'Content-Type': 'text/html; charset=utf-8',
     });
+    res.sendFile(fileToServe);
+  });
 
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+  if (IS_PRODUCTION) {
+    app.use(express.static(staticRoot));
   }
 
   server.listen(PORT, '0.0.0.0', () => {
