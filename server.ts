@@ -4037,6 +4037,10 @@ async function startServer(): Promise<void> {
     res.sendFile(fileToServe);
   });
 
+  for (const dir of ['css', 'js']) {
+    app.use(`/${dir}`, express.static(path.resolve(staticRoot, dir)));
+  }
+
   if (IS_PRODUCTION) {
     app.use(express.static(staticRoot));
   }
