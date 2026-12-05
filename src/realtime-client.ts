@@ -4,7 +4,8 @@ import {
   initAudioUnlock,
   playAudioTrack,
 } from './audio-player';
-import { getSupabaseClientAsync } from './lib/supabase';
+import { getSupabaseClientAsync, getSupabaseConfigSync } from './lib/supabase';
+import type { SupabaseConfigMeta } from './lib/supabase';
 import {
   applyChpCloseQuestion,
   applyChpControlTimer,
@@ -205,6 +206,133 @@ function randomDigitsInt(min: number, max: number): number {
   const arr = new Uint32Array(1);
   crypto.getRandomValues(arr);
   return min + (arr[0] % (max - min));
+}
+
+const serverClockState = {
+  calibrated: false,
+  minOff: -Infinity,
+  maxOff: Infinity,
+  perfOffset: 0,
+  wallOffset: 0,
+  lastSyncPerf: 0,
+};
+let clockSyncInFlight: Promise<void> | null = null;
+
+async function probeSupabaseServerClockOnce(cfg: SupabaseConfigMeta): Promise<boolean> {
+  if (!cfg.url || !cfg.anonKey || typeof fetch !== 'function') {
+    return false;
+  }
+  const probeUrl = `${cfg.url.replace(/\/+$/, '')}/rest/v1/olympia_rooms?select=room_id&limit=1`;
+  const p0 = performance.now();
+  const w0 = Date.now();
+  let res: Response;
+  try {
+    res = await fetch(probeUrl, {
+      method: 'HEAD',
+      cache: 'no-store',
+      headers: {
+        apikey: cfg.anonKey,
+        Authorization: `Bearer ${cfg.anonKey}`,
+      },
+    });
+  } catch {
+    return false;
+  }
+  const p1 = performance.now();
+  const w1 = Date.now();
+  const dateHeader = res.headers.get('date');
+  if (!dateHeader) return false;
+  const secMs = Date.parse(dateHeader);
+  if (!Number.isFinite(secMs)) return false;
+
+  const rtt = p1 - p0;
+  if (serverClockState.calibrated && rtt > 2500) {
+    return false;
+  }
+
+  const lo = secMs - p1;
+  const hi = secMs + 999 - p0;
+  const wallDrift = serverClockState.calibrated
+    ? Math.abs(p0 + serverClockState.perfOffset - (w0 + serverClockState.wallOffset))
+    : 0;
+
+  if (!serverClockState.calibrated || wallDrift > 1500) {
+    serverClockState.minOff = lo;
+    serverClockState.maxOff = hi;
+  } else {
+    const nextLo = Math.max(serverClockState.minOff, lo);
+    const nextHi = Math.min(serverClockState.maxOff, hi);
+    if (nextLo <= nextHi) {
+      serverClockState.minOff = nextLo;
+      serverClockState.maxOff = nextHi;
+    } else {
+      serverClockState.minOff = lo;
+      serverClockState.maxOff = hi;
+    }
+  }
+
+  serverClockState.perfOffset = (serverClockState.minOff + serverClockState.maxOff) / 2;
+  serverClockState.wallOffset =
+    serverClockState.perfOffset + (p0 + p1) / 2 - (w0 + w1) / 2;
+  serverClockState.calibrated = true;
+  serverClockState.lastSyncPerf = p1;
+  return true;
+}
+
+function scheduleServerClockRecalibration(
+  cfg: SupabaseConfigMeta | null,
+  forceReset = false,
+): Promise<void> {
+  if (!cfg || !cfg.url || !cfg.anonKey) return Promise.resolve();
+  if (clockSyncInFlight) return clockSyncInFlight;
+
+  clockSyncInFlight = (async () => {
+    try {
+      if (forceReset) {
+        serverClockState.minOff = -Infinity;
+        serverClockState.maxOff = Infinity;
+        serverClockState.calibrated = false;
+      }
+      for (let i = 0; i < 6; i += 1) {
+        await probeSupabaseServerClockOnce(cfg);
+        const spread = serverClockState.maxOff - serverClockState.minOff;
+        if (serverClockState.calibrated && Number.isFinite(spread) && spread <= 220) {
+          break;
+        }
+        if (i < 5) {
+          await new Promise((resolve) => setTimeout(resolve, 140));
+        }
+      }
+    } finally {
+      clockSyncInFlight = null;
+    }
+  })();
+
+  return clockSyncInFlight;
+}
+
+function getServerNowMs(): number {
+  if (!serverClockState.calibrated) {
+    return Date.now();
+  }
+  const perfNow = performance.now();
+  const wallNow = Date.now();
+  const fromPerf = perfNow + serverClockState.perfOffset;
+  const fromWall = wallNow + serverClockState.wallOffset;
+  if (Math.abs(fromWall - fromPerf) > 1500) {
+    const cfg = getSupabaseConfigSync();
+    if (cfg) {
+      void scheduleServerClockRecalibration(cfg, true);
+    }
+    return Math.round(fromWall);
+  }
+  if (perfNow - serverClockState.lastSyncPerf > 60000) {
+    const cfg = getSupabaseConfigSync();
+    if (cfg) {
+      void scheduleServerClockRecalibration(cfg, false);
+    }
+  }
+  return Math.round(fromPerf);
 }
 
 export async function createRoomOnServer(): Promise<RoomInfo> {
@@ -430,6 +558,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   let supabaseChannel: RealtimeChannel | null = null;
   let supabaseJoined = false;
   let supabaseExpiryTimer: number | null = null;
+  let visibilityHandler: (() => void) | null = null;
   let pendingAudioQueue: AudioCommandPayload[] = [];
   let inFlightMutations = 0;
   let mutationChain: Promise<void> = Promise.resolve();
@@ -439,6 +568,13 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
 
   function useEngineMode(): boolean {
     return Boolean(supabaseClient || staticBroadcastMode);
+  }
+
+  function getEngineNowMs(): number {
+    if (supabaseClient && getSupabaseConfigSync()) {
+      return getServerNowMs();
+    }
+    return Date.now();
   }
 
   const channel =
@@ -467,7 +603,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
         tangTocState: row.tang_toc_state,
         veDichState: row.ve_dich_state,
         chpState: row.chp_state,
-        updatedAt: Number.isFinite(parsedUpdated) ? parsedUpdated : Date.now(),
+        updatedAt: Number.isFinite(parsedUpdated) ? parsedUpdated : getEngineNowMs(),
       },
       fallback,
     );
@@ -503,7 +639,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
 
     if (candidates.length === 0) return;
     const earliest = Math.min(...candidates);
-    const delayMs = Math.max(15, earliest - Date.now());
+    const delayMs = Math.max(15, earliest - getEngineNowMs());
     supabaseExpiryTimer = window.setTimeout(() => {
       void queueSupabaseMutation((prev, nowMs) => {
         const res = applyExpiredTimers(prev, nowMs);
@@ -514,7 +650,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
 
   function applyHydratedSnapshot(snapshot: RoomSnapshot): void {
     latestRawSnapshot = snapshot;
-    const nowMs = Date.now();
+    const nowMs = getEngineNowMs();
     const live = hydrateLiveSnapshot(snapshot, nowMs);
     const perfNow = performance.now();
     emitState({
@@ -542,8 +678,11 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     prev: RoomSnapshot,
     next: RoomSnapshot,
   ): Record<string, unknown> {
+    const prevMs =
+      typeof prev.updatedAt === 'number' && Number.isFinite(prev.updatedAt) ? prev.updatedAt : 0;
+    const nextMs = Math.max(getEngineNowMs(), prevMs + 1);
     const patch: Record<string, unknown> = {
-      updated_at: new Date().toISOString(),
+      updated_at: new Date(nextMs).toISOString(),
     };
     if (prev.view !== next.view) patch.current_view = next.view;
     if (prev.showData !== next.showData) patch.show_data = next.showData;
@@ -565,7 +704,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
 
     mutationChain = mutationChain.then(async () => {
       if (destroyed) return;
-      const nowMs = Date.now();
+      const nowMs = getEngineNowMs();
       const prev = latestRawSnapshot;
       const next = reducer(prev, nowMs);
       if (next === prev) return;
@@ -639,6 +778,11 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       emitState({ roomError: 'not-found', connected: false });
       return;
     }
+
+    const sbConfig = getSupabaseConfigSync();
+    const initialClockPromise = sbConfig
+      ? probeSupabaseServerClockOnce(sbConfig).catch(() => false)
+      : Promise.resolve(false);
 
     const playerIndex = getPlayerIndexFromScreen(screen);
     if (playerIndex !== null && roomChannelKey !== 'default') {
@@ -728,13 +872,19 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       (!Array.isArray(rawCells) ||
         rawCells.length !== VE_DICH_BOARD_CELL_COUNT);
 
+    await initialClockPromise;
+    if (destroyed) return;
+    if (sbConfig) {
+      void scheduleServerClockRecalibration(sbConfig, false);
+    }
+
     let snapshot = rowToSnapshot(typedRow);
     if (isController) {
-      const expired = applyExpiredTimers(snapshot, Date.now());
+      const expired = applyExpiredTimers(snapshot, getEngineNowMs());
       snapshot = expired.next;
       if (expired.changed || needsPieceSeed || needsCellSeed) {
         const seedPatch: Record<string, unknown> = {
-          updated_at: new Date().toISOString(),
+          updated_at: new Date(getEngineNowMs()).toISOString(),
         };
         if (needsPieceSeed || expired.changed) {
           seedPatch.vcnv_state = snapshot.vcnvState;
@@ -753,6 +903,18 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     }
 
     applyHydratedSnapshot(snapshot);
+
+    if (typeof document !== 'undefined') {
+      visibilityHandler = () => {
+        if (!document.hidden && !destroyed) {
+          const cfg = getSupabaseConfigSync();
+          if (cfg) {
+            void scheduleServerClockRecalibration(cfg, true);
+          }
+        }
+      };
+      document.addEventListener('visibilitychange', visibilityHandler);
+    }
 
     const presenceKey = `${screen}-${Math.random().toString(36).slice(2, 10)}`;
     const rtChannel = sb.channel(`olympia-room:${roomChannelKey}`, {
@@ -2429,6 +2591,10 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     destroyed = true;
     clearTimers();
     clearSupabaseExpiryTimer();
+    if (visibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', visibilityHandler);
+      visibilityHandler = null;
+    }
     if (supabaseClient && supabaseChannel) {
       void supabaseClient.removeChannel(supabaseChannel);
       supabaseChannel = null;

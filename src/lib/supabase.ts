@@ -1,7 +1,13 @@
 import { createClient } from '@supabase/supabase-js';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
+export interface SupabaseConfigMeta {
+  url: string;
+  anonKey: string;
+}
+
 let cachedClient: SupabaseClient | null | undefined = undefined;
+let cachedConfig: SupabaseConfigMeta | null = null;
 let initPromise: Promise<SupabaseClient | null> | null = null;
 
 function isValidSupabaseHttpUrl(rawUrl: string): boolean {
@@ -19,7 +25,7 @@ function createTypedClient(url: string, anonKey: string): SupabaseClient | null 
   if (!cleanUrl || !cleanKey || !isValidSupabaseHttpUrl(cleanUrl)) {
     return null;
   }
-  return createClient(cleanUrl, cleanKey, {
+  const client = createClient(cleanUrl, cleanKey, {
     auth: {
       persistSession: false,
       autoRefreshToken: false,
@@ -31,6 +37,12 @@ function createTypedClient(url: string, anonKey: string): SupabaseClient | null 
       },
     },
   });
+  cachedConfig = { url: cleanUrl, anonKey: cleanKey };
+  return client;
+}
+
+export function getSupabaseConfigSync(): SupabaseConfigMeta | null {
+  return cachedConfig;
 }
 
 export function getSupabaseClientSync(): SupabaseClient | null {

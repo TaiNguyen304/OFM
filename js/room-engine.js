@@ -72,9 +72,9 @@ function normalize5Numbers(arr, fallback) {
   return out;
 }
 
-function computeRemainingFromEndsAt(running, endsAt, fallbackMs) {
+function computeRemainingFromEndsAt(running, endsAt, fallbackMs, nowMs = Date.now()) {
   if (running && typeof endsAt === 'number' && Number.isFinite(endsAt)) {
-    return Math.max(0, Math.round(endsAt - Date.now()));
+    return Math.max(0, Math.round(endsAt - nowMs));
   }
   return fallbackMs;
 }
@@ -625,7 +625,12 @@ export function applyKhoiDongTimer(prev, action, nowMs = Date.now()) {
   }
   if (action === 'pause') {
     if (!kd.timerRunning) return prev;
-    const remaining = computeRemainingFromEndsAt(kd.timerRunning, kd.timerEndsAt, kd.timerRemainingMs);
+    const remaining = computeRemainingFromEndsAt(
+      kd.timerRunning,
+      kd.timerEndsAt,
+      kd.timerRemainingMs,
+      nowMs,
+    );
     return {
       ...prev,
       khoiDongState: {
@@ -680,6 +685,7 @@ export function applyKhoiDongJudge(prev, action, targetPlayerIndex, nowMs = Date
       prev.khoiDongState.timerRunning,
       prev.khoiDongState.timerEndsAt,
       prev.khoiDongState.timerRemainingMs,
+      nowMs,
     );
     return {
       ...prev,
@@ -1641,6 +1647,7 @@ export function applyChpControlTimer(prev, action, nowMs = Date.now()) {
       prev.chpState.timerRunning,
       prev.chpState.timerEndsAt,
       prev.chpState.timerRemainingMs,
+      nowMs,
     );
     return {
       ...prev,
@@ -1823,6 +1830,7 @@ export function applyPlayerBuzz(prev, round, playerIndex, clientTimeMs, nowMs = 
         prev.veDichState.timerRunning,
         prev.veDichState.timerEndsAt,
         prev.veDichState.timerRemainingMs,
+        nowMs,
       );
       nextVeDichState = {
         ...prev.veDichState,
