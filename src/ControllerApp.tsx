@@ -414,7 +414,6 @@ export default function ControllerApp() {
   const vcnvSortedBuzzes = [...syncState.monitorData.buzzes.round2].sort(
     (a, b) => a.timeMs - b.timeMs || a.timestamp - b.timestamp,
   );
-  const vcnvFastestBuzz = vcnvSortedBuzzes[0];
   const vcnvImageLink =
     syncState.showData.questionBank?.vcnvImageLink?.trim() ||
     vcnvItems[0]?.imageLink?.trim() ||
@@ -2276,7 +2275,9 @@ export default function ControllerApp() {
                       syncState.showData.players[idx]?.trim() ||
                       `Player ${idx + 1}`;
                     const pScore = Number(syncState.showData.scores[idx] ?? 0);
-                    const isHighlighted = vcnvFastestBuzz?.playerIndex === idx;
+                    const isHighlighted = vcnvSortedBuzzes.some(
+                      (b) => b.playerIndex === idx,
+                    );
                     const bgColor = isHighlighted ? '#F472B6' : '#1E40AF';
                     const textColor = getContrastTextForColors([bgColor]);
 
@@ -2297,7 +2298,6 @@ export default function ControllerApp() {
                             {pScore}
                           </span>
                         </div>
-
                         <div className="flex shrink-0 items-center gap-0.5">
                           {[80, 50, 30, 15, 10].map((pts) => (
                             <button
@@ -2348,23 +2348,15 @@ export default function ControllerApp() {
                         syncState.showData.players[entry.playerIndex]?.trim() ||
                         entry.playerName ||
                         `Player ${entry.playerIndex + 1}`;
-                      const isFirst = rankIdx === 0;
                       return (
                         <li
                           key={`${entry.playerIndex}-${entry.timestamp}`}
-                          className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs ${
-                            isFirst
-                              ? 'border-purple-500/80 bg-purple-950/50 text-white'
-                              : 'border-slate-800 bg-[#0B1120] text-slate-200'
-                          }`}
+                          className="flex items-center justify-between gap-2 rounded-md border border-pink-400/70 bg-pink-950/30 px-2.5 py-1.5 text-xs text-white"
                         >
                           <div className="flex min-w-0 items-center gap-1.5">
                             <span
-                              className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded font-mono-tabular text-[10px] font-semibold ${
-                                isFirst
-                                  ? 'bg-purple-600 text-white'
-                                  : 'bg-slate-800 text-slate-300'
-                              }`}
+                              style={{ backgroundColor: '#F472B6', color: '#000000' }}
+                              className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded font-mono-tabular text-[10px] font-semibold"
                             >
                               {rankIdx + 1}
                             </span>

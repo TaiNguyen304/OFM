@@ -447,6 +447,41 @@ export class ViewerStageController {
     }
   }
 
+  _updateVcnvBuzzRow(mon, showData) {
+    const host = this.rootEl.querySelector('[data-role="vcnv-buzz-row"]');
+    if (!host) return;
+    const sortedBuzzes = [...(mon.buzzes?.round2 ?? [])].sort(
+      (a, b) => a.timeMs - b.timeMs || a.timestamp - b.timestamp,
+    );
+    if (sortedBuzzes.length === 0) {
+      host.style.display = 'none';
+      if (host.dataset.buzzHtml !== '') {
+        host.dataset.buzzHtml = '';
+        host.innerHTML = '';
+      }
+      return;
+    }
+    host.style.display = 'flex';
+    const nextHtml = sortedBuzzes
+      .map((entry, rankIdx) => {
+        const pName =
+          showData.players[entry.playerIndex]?.trim() ||
+          entry.playerName ||
+          `Player ${entry.playerIndex + 1}`;
+        return `
+          <div style="background-color:#F472B6;color:#000000;" class="flex h-11 min-w-0 flex-1 max-w-[240px] items-center justify-center gap-1.5 border-2 border-white px-3 text-center shadow-lg">
+            <span class="shrink-0 font-mono-tabular text-xs opacity-80">${rankIdx + 1}.</span>
+            <span class="truncate font-display text-sm sm:text-base">${escapeHtml(pName)}</span>
+          </div>
+        `;
+      })
+      .join('');
+    if (host.dataset.buzzHtml !== nextHtml) {
+      host.dataset.buzzHtml = nextHtml;
+      host.innerHTML = nextHtml;
+    }
+  }
+
   _renderVcnv(state, vcnv, mon, showData, playerSlots, rebuilt) {
     const vcnvItems = showData.questionBank?.vuotChuongNgaiVat ?? [];
 
@@ -462,7 +497,10 @@ export class ViewerStageController {
         statuses: vcnv.rowStatuses,
         rows: vcnvItems.slice(0, VCNV_ROW_COUNT).map((it) => `${it?.charCount ?? 0}|${it?.answer ?? ''}`),
       });
-      if (!rebuilt && sig === this._lastVcnvRowsSig) return;
+      if (!rebuilt && sig === this._lastVcnvRowsSig) {
+        this._updateVcnvBuzzRow(mon, showData);
+        return;
+      }
       this._lastVcnvRowsSig = sig;
       this.cleanups.push(() => {
         this._lastVcnvRowsSig = '';
@@ -511,8 +549,10 @@ export class ViewerStageController {
       this.rootEl.innerHTML = `
         <div class="flex w-full flex-1 flex-col items-center justify-center overflow-x-hidden bg-[#0B1120] px-8 py-6 text-slate-100">
           <div class="flex w-full flex-col justify-center gap-3">${rowsHtml}</div>
+          <div data-role="vcnv-buzz-row" class="mx-auto mt-5 hidden w-full max-w-6xl flex-nowrap items-center justify-start gap-3"></div>
         </div>
       `;
+      this._updateVcnvBuzzRow(mon, showData);
       return;
     }
 
@@ -528,6 +568,7 @@ export class ViewerStageController {
         const questionBoxText = getContrastTextForColors([questionBoxBg]);
         this.rootEl.innerHTML = `
           <div class="flex w-full flex-1 flex-col justify-end overflow-x-hidden bg-[#0B1120] p-6 text-slate-100">
+            <div data-role="vcnv-buzz-row" class="mx-auto mb-4 hidden w-full max-w-6xl flex-nowrap items-center justify-start gap-3"></div>
             <div class="mx-auto flex w-full max-w-6xl items-center gap-5">
               <div data-role="vcnv-qbox" style="background-color:${questionBoxBg};color:${questionBoxText};" class="kd-slide-panel kd-slide-center flex min-h-[200px] flex-1 flex-col items-start justify-center border-2 border-[#FEF08A] p-6 text-left shadow-xl"></div>
               <div data-role="vcnv-timer" data-vcnv-circle="true" style="background-color:#000000;color:#FFFFFF;" class="kd-slide-panel kd-slide-center flex h-32 w-32 shrink-0 items-center justify-center border-4 border-[#FACC15] font-mono-tabular text-5xl font-black shadow-xl sm:h-36 sm:w-36"></div>
@@ -570,6 +611,7 @@ export class ViewerStageController {
         };
         this._startTickerIfNeeded(vcnv.timerRunning);
       }
+      this._updateVcnvBuzzRow(mon, showData);
       return;
     }
 
@@ -611,7 +653,11 @@ export class ViewerStageController {
           row.append(nameBox, ansBox);
           stack.appendChild(row);
         }
-        wrap.appendChild(stack);
+        const buzzRow = document.createElement('div');
+        buzzRow.dataset.role = 'vcnv-buzz-row';
+        buzzRow.className =
+          'mx-auto mt-4 hidden w-full max-w-4xl flex-nowrap items-center justify-start gap-3';
+        wrap.append(stack, buzzRow);
         this.rootEl.appendChild(wrap);
         this.cleanups.push(() => {
           for (const b of this._vcnvAnsBoxes ?? []) b.destroy();
@@ -641,6 +687,7 @@ export class ViewerStageController {
         if (nameEl && nameEl.textContent !== pName) nameEl.textContent = pName;
         this._vcnvAnsBoxes?.[pos]?.update(val);
       });
+      this._updateVcnvBuzzRow(mon, showData);
       return;
     }
 
@@ -651,11 +698,12 @@ export class ViewerStageController {
     if (rebuilt) {
       this.rootEl.innerHTML = `
         <div class="flex w-full flex-1 flex-col items-center justify-center overflow-hidden bg-[#0B1120] p-6 text-slate-100">
-          <div class="relative aspect-video w-full max-w-4xl overflow-hidden border-2 border-[#FDE047] bg-[#0F172A] shadow-2xl">
+          <div style="max-width:min(56rem,calc((100vh - 9.5rem) * 16 / 9));" class="relative aspect-video w-full overflow-hidden border-2 border-[#FDE047] bg-[#0F172A] shadow-2xl">
             <div data-role="vcnv-img-host" class="absolute inset-0 h-full w-full"></div>
             <svg data-role="vcnv-svg" viewBox="0 0 160 90" preserveAspectRatio="none" class="absolute inset-0 h-full w-full"></svg>
             <div data-role="vcnv-nums" class="pointer-events-none absolute inset-0"></div>
           </div>
+          <div data-role="vcnv-buzz-row" style="max-width:min(56rem,calc((100vh - 9.5rem) * 16 / 9));" class="mx-auto mt-4 hidden w-full flex-nowrap items-center justify-start gap-3"></div>
         </div>
       `;
     }
@@ -695,6 +743,7 @@ export class ViewerStageController {
         nums.innerHTML = numsHtml;
       }
     }
+    this._updateVcnvBuzzRow(mon, showData);
   }
 
   _renderTangToc(state, tt, mon, showData, playerSlots, rebuilt) {

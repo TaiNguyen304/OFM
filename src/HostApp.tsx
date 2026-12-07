@@ -135,9 +135,9 @@ export default function HostApp() {
   const vcnvSubViewLabel =
     VCNV_SUB_VIEWS.find((s) => s.id === vcnvState.subView)?.label ??
     vcnvState.subView;
-  const vcnvFastestBuzz = [...monitorData.buzzes.round2].sort(
+  const vcnvSortedBuzzes = [...monitorData.buzzes.round2].sort(
     (a, b) => a.timeMs - b.timeMs || a.timestamp - b.timestamp,
-  )[0];
+  );
   const vcnvObstacleImage =
     showData.questionBank?.vcnvImageLink?.trim() ||
     vcnvItems[0]?.imageLink?.trim() ||
@@ -359,13 +359,26 @@ export default function HostApp() {
                 </div>
               </div>
 
-              {vcnvFastestBuzz && (
-                <div className="mt-3 rounded-lg border border-purple-800/70 bg-purple-950/40 px-3.5 py-2 text-xs text-purple-200">
-                  Bấm chuông nhanh nhất:{' '}
-                  {showData.players[vcnvFastestBuzz.playerIndex]?.trim() ||
-                    vcnvFastestBuzz.playerName ||
-                    `Player ${vcnvFastestBuzz.playerIndex + 1}`}{' '}
-                  ({(vcnvFastestBuzz.timeMs / 1000).toFixed(3)}s)
+              {vcnvSortedBuzzes.length > 0 && (
+                <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-pink-400/60 bg-pink-950/30 px-3.5 py-2 text-xs text-slate-100">
+                  <span className="shrink-0 font-semibold text-pink-300">
+                    Thứ tự bấm chuông:
+                  </span>
+                  {vcnvSortedBuzzes.map((buzz, rankIdx) => {
+                    const bName =
+                      showData.players[buzz.playerIndex]?.trim() ||
+                      buzz.playerName ||
+                      `Player ${buzz.playerIndex + 1}`;
+                    return (
+                      <span
+                        key={`${buzz.playerIndex}-${buzz.timestamp}`}
+                        style={{ backgroundColor: '#F472B6', color: '#000000' }}
+                        className="inline-flex items-center gap-1 rounded border border-white px-2 py-0.5 font-mono-tabular text-xs"
+                      >
+                        {rankIdx + 1}. {bName} ({(buzz.timeMs / 1000).toFixed(3)}s)
+                      </span>
+                    );
+                  })}
                 </div>
               )}
 

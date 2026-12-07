@@ -1015,7 +1015,6 @@ function renderMain() {
     const vcnvSortedBuzzes = [...monitorData.buzzes.round2].sort(
       (a, b) => a.timeMs - b.timeMs || a.timestamp - b.timestamp,
     );
-    const vcnvFastestBuzz = vcnvSortedBuzzes[0];
 
     let subBodyHtml = '';
     if (vcnv.subView === 'hang-ngang') {
@@ -1314,7 +1313,7 @@ function renderMain() {
                 .map((idx) => {
                   const pName = showData.players[idx]?.trim() || `Player ${idx + 1}`;
                   const pScore = Number(showData.scores[idx] ?? 0);
-                  const isHighlighted = vcnvFastestBuzz?.playerIndex === idx;
+                  const isHighlighted = vcnvSortedBuzzes.some((b) => b.playerIndex === idx);
                   const bgColor = isHighlighted ? '#F472B6' : '#1E40AF';
                   const textColor = getContrastTextForColors([bgColor]);
                   return `
@@ -1353,15 +1352,10 @@ function renderMain() {
                         showData.players[entry.playerIndex]?.trim() ||
                         entry.playerName ||
                         `Player ${entry.playerIndex + 1}`;
-                      const isFirst = rankIdx === 0;
                       return `
-                        <li class="flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs ${
-                          isFirst ? 'border-purple-500/80 bg-purple-950/50 text-white' : 'border-slate-800 bg-[#0B1120] text-slate-200'
-                        }">
+                        <li class="flex items-center justify-between gap-2 rounded-md border border-pink-400/70 bg-pink-950/30 px-2.5 py-1.5 text-xs text-white">
                           <div class="flex min-w-0 items-center gap-1.5">
-                            <span class="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded font-mono-tabular text-[10px] font-semibold ${
-                              isFirst ? 'bg-purple-600 text-white' : 'bg-slate-800 text-slate-300'
-                            }">${rankIdx + 1}</span>
+                            <span style="background-color:#F472B6;color:#000000;" class="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded font-mono-tabular text-[10px] font-semibold">${rankIdx + 1}</span>
                             <span class="truncate font-display text-xs">${escapeHtml(pName)}</span>
                           </div>
                           <span class="shrink-0 font-mono-tabular text-xs font-semibold text-emerald-400">${(entry.timeMs / 1000).toFixed(3)}s</span>

@@ -532,6 +532,39 @@ export default function ViewerStage({
 
   if (view === 'vuot-chuong-ngai-vat') {
     const vcnvItems = showData.questionBank?.vuotChuongNgaiVat ?? [];
+    const vcnvSortedBuzzes = [...(mon.buzzes.round2 ?? [])].sort(
+      (a, b) => a.timeMs - b.timeMs || a.timestamp - b.timestamp,
+    );
+    const renderVcnvBuzzRow = (extraClassName: string, maxWidthStyle?: string) => {
+      if (vcnvSortedBuzzes.length === 0) return null;
+      return (
+        <div
+          style={maxWidthStyle ? { maxWidth: maxWidthStyle } : undefined}
+          className={`mx-auto flex w-full flex-nowrap items-center justify-start gap-3 ${extraClassName}`}
+        >
+          {vcnvSortedBuzzes.map((entry, rankIdx) => {
+            const pName =
+              showData.players[entry.playerIndex]?.trim() ||
+              entry.playerName ||
+              `Player ${entry.playerIndex + 1}`;
+            return (
+              <div
+                key={`${entry.playerIndex}-${entry.timestamp}`}
+                style={{ backgroundColor: '#F472B6', color: '#000000' }}
+                className="flex h-11 min-w-0 max-w-[240px] flex-1 items-center justify-center gap-1.5 border-2 border-white px-3 text-center shadow-lg"
+              >
+                <span className="shrink-0 font-mono-tabular text-xs opacity-80">
+                  {rankIdx + 1}.
+                </span>
+                <span className="truncate font-display text-sm sm:text-base">
+                  {pName}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      );
+    };
 
     // 1. Sub-view Hàng ngang: 8 hàng ngang gồm các ô tròn theo số ký tự đáp án
     if (vcnv.subView === 'hang-ngang') {
@@ -617,6 +650,7 @@ export default function ViewerStage({
               );
             })}
           </div>
+          {renderVcnvBuzzRow('mt-5 max-w-6xl')}
         </div>
       );
     }
@@ -644,6 +678,7 @@ export default function ViewerStage({
 
       return (
         <div className="flex w-full flex-1 flex-col justify-end overflow-x-hidden bg-[#0B1120] p-6 text-slate-100">
+          {renderVcnvBuzzRow('mb-4 max-w-6xl')}
           <div className="mx-auto flex w-full max-w-6xl items-center gap-5">
             <div
               style={{ backgroundColor: questionBoxBg, color: questionBoxText }}
@@ -724,6 +759,7 @@ export default function ViewerStage({
               );
             })}
           </div>
+          {renderVcnvBuzzRow('mt-4 max-w-4xl')}
         </div>
       );
     }
@@ -733,10 +769,14 @@ export default function ViewerStage({
       showData.questionBank?.vcnvImageLink?.trim() ||
       vcnvItems[0]?.imageLink?.trim() ||
       '';
+    const imageMaxWidth = 'min(56rem, calc((100vh - 9.5rem) * 16 / 9))';
 
     return (
       <div className="flex w-full flex-1 flex-col items-center justify-center overflow-hidden bg-[#0B1120] p-6 text-slate-100">
-        <div className="relative aspect-video w-full max-w-4xl overflow-hidden border-2 border-[#FDE047] bg-[#0F172A] shadow-2xl">
+        <div
+          style={{ maxWidth: imageMaxWidth }}
+          className="relative aspect-video w-full overflow-hidden border-2 border-[#FDE047] bg-[#0F172A] shadow-2xl"
+        >
           {obstacleImage ? (
             <img
               src={obstacleImage}
@@ -803,6 +843,7 @@ export default function ViewerStage({
             })}
           </div>
         </div>
+        {renderVcnvBuzzRow('mt-4', imageMaxWidth)}
       </div>
     );
   }
